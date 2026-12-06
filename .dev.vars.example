@@ -1,0 +1,4 @@
+# Local development secrets (copy to .dev.vars — never commit .dev.vars)
+# Generate strong random tokens with: openssl rand -hex 32
+SCROBBLE_TOKEN=replace-with-random-scrobble-ingest-token
+MCP_TOKEN=replace-with-random-mcp-readonly-token

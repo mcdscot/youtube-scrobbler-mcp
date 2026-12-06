@@ -1,0 +1,404 @@
+import { extractAuthToken, verifySecret } from "./auth";
+import {
+  deleteListen,
+  getListenCount,
+  getListenTimeBounds,
+  getRecentListens,
+  insertListens,
+  upsertNowPlaying,
+  type ListenInput,
+  type ListenRow,
+} from "./db";
+
+const MAX_BODY_BYTES = 512 * 1024; // 512 KiB cap to protect Worker memory
+const MAX_BATCH_SIZE = 500;
+
+class BodyTooLargeError extends Error {}
+class InvalidJsonError extends Error {}
+
+function jsonError(code: number, error: string): Response {
+  return Response.json({ code, error }, { status: code });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function optString(value: unknown, maxLen: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function optNonNegInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Math.round(value);
+}
+
+function extractDurationMs(info: Record<string, unknown> | null): number | null {
+  if (!info) return null;
+  const durationMs = optNonNegInt(info.duration_ms);
+  if (durationMs !== null) return durationMs;
+  if (typeof info.duration === "number" && Number.isFinite(info.duration) && info.duration >= 0) {
+    return Math.round(info.duration * 1000);
+  }
+  return null;
+}
+
+function extractStringArray(value: unknown, maxItems: number, maxLen: number): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: string[] = [];
+  for (const entry of value.slice(0, maxItems)) {
+    const s = optString(entry, maxLen);
+    if (s) out.push(s);
+  }
+  return out.length > 0 ? out : null;
+}
+
+export async function readBoundedJson(
+  request: Request,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<unknown> {
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      throw new BodyTooLargeError();
+    }
+  }
+
+  const reader = request.body?.getReader();
+  if (!reader) {
+    throw new InvalidJsonError("Empty request body");
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new BodyTooLargeError();
+    }
+    chunks.push(value);
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    return JSON.parse(new TextDecoder().decode(merged));
+  } catch {
+    throw new InvalidJsonError("Malformed JSON body");
+  }
+}
+
+interface ParsedTrackMeta {
+  artist_name: string;
+  track_name: string;
+  release_name: string | null;
+  additional_info: Record<string, unknown> | null;
+}
+
+function parseTrackMetadata(raw: unknown): ParsedTrackMeta | null {
+  if (!isRecord(raw)) return null;
+  const artist_name = optString(raw.artist_name, 512);
+  const track_name = optString(raw.track_name, 512);
+  if (!artist_name || !track_name) return null;
+
+  const release_name = optString(raw.release_name, 512);
+  const additional_info = isRecord(raw.additional_info) ? raw.additional_info : null;
+
+  return { artist_name, track_name, release_name, additional_info };
+}
+
+function toListenBrainzFormat(row: ListenRow, username: string) {
+  let extraInfo: Record<string, unknown> = {};
+  if (row.additional_info) {
+    try {
+      const parsed: unknown = JSON.parse(row.additional_info);
+      if (isRecord(parsed)) {
+        extraInfo = parsed;
+      }
+    } catch {
+      extraInfo = {};
+    }
+  }
+
+  return {
+    listened_at: row.listened_at,
+    inserted_at: row.created_at,
+    user_name: username,
+    recording_msid: `scrobble-${row.id}`,
+    track_metadata: {
+      artist_name: row.artist_name,
+      track_name: row.track_name,
+      ...(row.release_name ? { release_name: row.release_name } : {}),
+      additional_info: {
+        ...extraInfo,
+        ...(row.duration_ms !== null ? { duration_ms: row.duration_ms } : {}),
+        ...(row.media_player ? { media_player: row.media_player } : {}),
+        ...(row.music_service ? { music_service: row.music_service } : {}),
+        ...(row.music_service_name ? { music_service_name: row.music_service_name } : {}),
+        ...(row.submission_client ? { submission_client: row.submission_client } : {}),
+        ...(row.origin_url ? { origin_url: row.origin_url } : {}),
+      },
+    },
+  };
+}
+
+export async function handleListenBrainzRequest(
+  request: Request,
+  env: Env,
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const username = env.LISTENER_USERNAME || "listener";
+
+  // 1. GET /1/validate-token (called by Pano Scrobbler when adding Custom ListenBrainz)
+  if (path === "/1/validate-token" && request.method === "GET") {
+    const token = extractAuthToken(request, "Token", "token");
+    const valid = await verifySecret(token, env.SCROBBLE_TOKEN);
+
+    console.log(
+      JSON.stringify({
+        event: "listenbrainz_validate_token",
+        valid,
+      }),
+    );
+
+    if (!valid) {
+      return Response.json({
+        code: 200,
+        message: "Token invalid.",
+        valid: false,
+      });
+    }
+
+    return Response.json({
+      code: 200,
+      message: "Token valid.",
+      valid: true,
+      user_name: username,
+    });
+  }
+
+  // 2. POST /1/submit-listens
+  if (path === "/1/submit-listens" && request.method === "POST") {
+    const token = extractAuthToken(request, "Token");
+    const valid = await verifySecret(token, env.SCROBBLE_TOKEN);
+    if (!valid) {
+      console.log(JSON.stringify({ event: "listenbrainz_auth_failed", path }));
+      return jsonError(401, "You need to provide an Authorization header.");
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await readBoundedJson(request);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return jsonError(413, "Payload exceeds maximum allowed size.");
+      }
+      return jsonError(400, err instanceof Error ? err.message : "Invalid JSON.");
+    }
+
+    if (!isRecord(rawBody)) {
+      return jsonError(400, "Invalid ListenBrainz payload: expected JSON object.");
+    }
+
+    const listenType = rawBody.listen_type;
+    if (listenType !== "single" && listenType !== "playing_now" && listenType !== "import") {
+      return jsonError(400, "Invalid listen_type: must be 'single', 'playing_now', or 'import'.");
+    }
+
+    if (
+      !Array.isArray(rawBody.payload) ||
+      rawBody.payload.length === 0 ||
+      rawBody.payload.length > MAX_BATCH_SIZE
+    ) {
+      return jsonError(
+        400,
+        `Invalid payload: expected array with 1 to ${MAX_BATCH_SIZE} items.`,
+      );
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (listenType === "playing_now") {
+      const first = rawBody.payload[0];
+      if (!isRecord(first)) {
+        return jsonError(400, "Invalid playing_now item.");
+      }
+      const meta = parseTrackMetadata(first.track_metadata);
+      if (!meta) {
+        return jsonError(400, "Invalid track_metadata in playing_now payload.");
+      }
+
+      const info = meta.additional_info;
+      await upsertNowPlaying(env.DB, {
+        updated_at: nowSec,
+        artist_name: meta.artist_name,
+        track_name: meta.track_name,
+        release_name: meta.release_name,
+        duration_ms: extractDurationMs(info),
+        media_player: optString(info?.media_player, 256),
+        music_service: optString(info?.music_service, 256),
+        music_service_name: optString(info?.music_service_name, 256),
+      });
+
+      console.log(JSON.stringify({ event: "scrobble_playing_now" }));
+      return Response.json({ status: "ok" });
+    }
+
+    const rows: ListenInput[] = [];
+    for (const item of rawBody.payload) {
+      if (!isRecord(item)) {
+        return jsonError(400, "Each listen item must be an object.");
+      }
+      const meta = parseTrackMetadata(item.track_metadata);
+      if (!meta) {
+        return jsonError(400, "Each listen item must include artist_name and track_name.");
+      }
+
+      let listenedAt = nowSec;
+      if (item.listened_at !== undefined) {
+        if (
+          typeof item.listened_at !== "number" ||
+          !Number.isInteger(item.listened_at) ||
+          item.listened_at <= 0
+        ) {
+          return jsonError(400, "listened_at must be a positive integer Unix timestamp.");
+        }
+        listenedAt = item.listened_at;
+      }
+
+      const info = meta.additional_info;
+      const artistMbids = extractStringArray(info?.artist_mbids, 50, 128);
+
+      rows.push({
+        listened_at: listenedAt,
+        artist_name: meta.artist_name,
+        track_name: meta.track_name,
+        release_name: meta.release_name,
+        duration_ms: extractDurationMs(info),
+        media_player: optString(info?.media_player, 256),
+        music_service: optString(info?.music_service, 256),
+        music_service_name: optString(info?.music_service_name, 256),
+        submission_client: optString(info?.submission_client, 256),
+        origin_url: optString(info?.origin_url, 2048),
+        recording_mbid: optString(info?.recording_mbid, 128),
+        release_mbid: optString(info?.release_mbid, 128),
+        artist_mbids: artistMbids ? JSON.stringify(artistMbids) : null,
+        additional_info: info ? JSON.stringify(info) : null,
+      });
+    }
+
+    const { inserted, duplicates } = await insertListens(env.DB, rows);
+
+    console.log(
+      JSON.stringify({
+        event: "scrobble_submitted",
+        listen_type: listenType,
+        received: rows.length,
+        inserted,
+        duplicates,
+      }),
+    );
+
+    return Response.json({ status: "ok" });
+  }
+
+  // 3. POST /1/delete-listen
+  if (path === "/1/delete-listen" && request.method === "POST") {
+    const token = extractAuthToken(request, "Token");
+    const valid = await verifySecret(token, env.SCROBBLE_TOKEN);
+    if (!valid) {
+      return jsonError(401, "You need to provide an Authorization header.");
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await readBoundedJson(request);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return jsonError(413, "Payload exceeds maximum allowed size.");
+      }
+      return jsonError(400, "Invalid JSON.");
+    }
+
+    if (
+      !isRecord(rawBody) ||
+      typeof rawBody.listened_at !== "number" ||
+      !Number.isInteger(rawBody.listened_at) ||
+      rawBody.listened_at <= 0
+    ) {
+      return jsonError(400, "Invalid delete-listen payload.");
+    }
+
+    const deleted = await deleteListen(
+      env.DB,
+      rawBody.listened_at,
+      typeof rawBody.recording_msid === "string" ? rawBody.recording_msid : undefined,
+    );
+    console.log(JSON.stringify({ event: "scrobble_deleted", deleted }));
+    return Response.json({ status: "ok" });
+  }
+
+  // 4. GET /1/user/:user/listens (auth-gated for security)
+  const listensMatch = /^\/1\/user\/([^/]+)\/listens$/.exec(path);
+  if (listensMatch && request.method === "GET") {
+    const token = extractAuthToken(request, "Token");
+    const valid = await verifySecret(token, env.SCROBBLE_TOKEN);
+    if (!valid) {
+      return jsonError(401, "Authorization required.");
+    }
+
+    const countParam = Number(url.searchParams.get("count") ?? "25");
+    const limit = Number.isFinite(countParam)
+      ? Math.min(Math.max(Math.trunc(countParam), 1), 100)
+      : 25;
+
+    const minTsParam = url.searchParams.get("min_ts");
+    const maxTsParam = url.searchParams.get("max_ts");
+    const minTs = minTsParam !== null && /^\d+$/.test(minTsParam) ? Number(minTsParam) : undefined;
+    const maxTs = maxTsParam !== null && /^\d+$/.test(maxTsParam) ? Number(maxTsParam) : undefined;
+
+    const [rows, bounds] = await Promise.all([
+      getRecentListens(env.DB, limit, { minTs, maxTs }),
+      getListenTimeBounds(env.DB),
+    ]);
+
+    return Response.json({
+      payload: {
+        count: rows.length,
+        latest_listen_ts: bounds.latest,
+        oldest_listen_ts: bounds.oldest,
+        user_id: username,
+        listens: rows.map((row) => toListenBrainzFormat(row, username)),
+      },
+    });
+  }
+
+  // 5. GET /1/user/:user/listen-count (auth-gated for security)
+  const countMatch = /^\/1\/user\/([^/]+)\/listen-count$/.exec(path);
+  if (countMatch && request.method === "GET") {
+    const token = extractAuthToken(request, "Token");
+    const valid = await verifySecret(token, env.SCROBBLE_TOKEN);
+    if (!valid) {
+      return jsonError(401, "Authorization required.");
+    }
+
+    const count = await getListenCount(env.DB);
+    return Response.json({ payload: { count } });
+  }
+
+  return null;
+}

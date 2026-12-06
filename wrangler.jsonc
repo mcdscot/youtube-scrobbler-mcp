@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "music-scrobble-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-06",
+  "compatibility_flags": ["nodejs_compat"],
+  // Optional: attach your own custom domain on Cloudflare
+  // "routes": [
+  //   {
+  //     "pattern": "scrobbler.example.com",
+  //     "custom_domain": true
+  //   }
+  // ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "music-scrobble-db",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "LISTENER_USERNAME": "listener"
+  },
+  "secrets": {
+    "required": ["SCROBBLE_TOKEN", "MCP_TOKEN"]
+  }
+}
