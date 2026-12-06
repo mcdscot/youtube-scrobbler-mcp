@@ -90,3 +90,7 @@ npm test
 npm run db:migrate:local
 npm run dev
 ```
+
+## License
+
+[MIT](LICENSE)
