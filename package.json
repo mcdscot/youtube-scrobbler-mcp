@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:ci": "node scripts/deploy-ci.mjs",
     "typegen": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -14,9 +15,10 @@
     "db:migrate:remote": "wrangler d1 migrations apply music-scrobble-db --remote"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "latest",
-    "typescript": "^5.8.0",
-    "vitest": "latest",
-    "wrangler": "latest"
+    "@cloudflare/vitest-plugin": "^1.10.3",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
   }
 }

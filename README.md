@@ -36,6 +36,16 @@ openssl rand -hex 32 | npx wrangler secret put MCP_TOKEN
 npm run deploy
 ```
 
+### Optional: Automated Deploy via Cloudflare Workers Builds
+
+To connect this public repository to Cloudflare Workers Builds without committing your D1 UUID or custom domain:
+
+1. Set **Build command** to `npm run typegen && npm run typecheck` and **Deploy command** to `npm run deploy:ci`.
+2. Add private build environment variables in Cloudflare:
+   - `D1_DATABASE_ID` — your D1 database UUID
+   - `CUSTOM_DOMAIN` — optional custom hostname (e.g. `scrobbler.example.com`; automatically disables `workers.dev` and preview URLs)
+   - `LISTENER_USERNAME` — optional display username returned by `/1/validate-token`
+
 ### Optional: Custom Domain & Cloudflare Browser Integrity Check
 
 Uncomment the `routes` block in `wrangler.jsonc` (e.g. `scrobbler.example.com` with `"custom_domain": true`) and redeploy.
