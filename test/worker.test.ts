@@ -627,6 +627,7 @@ describe("music-scrobble-mcp Worker", () => {
       album: "Radio 6 Music",
       source: "Sonos",
       station: "BBC 6 Music",
+      show: "Lauren Laverne 10:00 – 13:00",
       is_presenter_link: false,
     });
 
@@ -635,8 +636,79 @@ describe("music-scrobble-mcp Worker", () => {
       album: "Radio 6 Music",
       source: "Sonos",
       station: "BBC 6 Music",
+      show: "Lauren Laverne 10:00 – 13:00",
       is_presenter_link: true,
     });
+
+    // Live /now-playing/state excludes presenter links from recent_listens and attaches show to music tracks
+    const liveStateRes = await SELF.fetch("http://localhost/now-playing/state");
+    expect(liveStateRes.status).toBe(200);
+    const liveState = (await liveStateRes.json()) as {
+      recent_listens: Array<{
+        artist_name: string;
+        track_name: string;
+        show: string | null;
+        is_presenter_link: boolean;
+      }>;
+    };
+    expect(liveState.recent_listens.some((t) => t.is_presenter_link)).toBe(false);
+    expect(liveState.recent_listens.some((t) => t.artist_name.includes("Lauren Laverne"))).toBe(
+      false,
+    );
+    const liveFactoryFloor = liveState.recent_listens.find(
+      (t) => t.artist_name === "Factory Floor",
+    );
+    expect(liveFactoryFloor?.show).toBe("Lauren Laverne 10:00 – 13:00");
+
+    // A playing_now presenter link must NOT replace an actively playing song on /now-playing/state
+    await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "playing_now",
+        payload: [
+          {
+            track_metadata: {
+              artist_name: "Erika de Casier",
+              track_name: "Whispers",
+              release_name: "Radio 6 Music",
+            },
+          },
+        ],
+      }),
+    });
+    await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "playing_now",
+        payload: [
+          {
+            track_metadata: {
+              artist_name: "Lauren Laverne 10:00 – 13:00",
+              track_name: "Words from David Stubbs around new Burial collection of essays",
+              release_name: "Radio 6 Music",
+            },
+          },
+        ],
+      }),
+    });
+    const afterPresenterNp = (await (
+      await SELF.fetch("http://localhost/now-playing/state")
+    ).json()) as {
+      is_playing: boolean;
+      now_playing: { artist_name: string; track_name: string; show: string | null } | null;
+    };
+    expect(afterPresenterNp.is_playing).toBe(true);
+    expect(afterPresenterNp.now_playing?.artist_name).toBe("Erika de Casier");
+    expect(afterPresenterNp.now_playing?.track_name).toBe("Whispers");
+    expect(afterPresenterNp.now_playing?.show).toBe("Lauren Laverne 10:00 – 13:00");
 
     const bbcSoundsPhone = recentPayload.tracks.find((t) => t.artist === "Vashti Bunyan");
     expect(bbcSoundsPhone).toMatchObject({
@@ -700,7 +772,7 @@ describe("music-scrobble-mcp Worker", () => {
 
     // 3. Backfill idempotency: wipe derived columns on existing rows, run backfill twice
     await env.DB.prepare(
-      "UPDATE listens SET source = NULL, station = NULL, is_presenter_link = 0 WHERE listened_at >= ?",
+      "UPDATE listens SET source = NULL, station = NULL, show = NULL, is_presenter_link = 0 WHERE listened_at >= ?",
     )
       .bind(baseTs)
       .run();

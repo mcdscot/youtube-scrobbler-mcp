@@ -54,7 +54,110 @@ const STATION_SUFFIX_RE = /^(?:\s*(?:[-–—:|/]|[(]))/;
  * Matches presenter show slots in the artist field, e.g.
  * "Lauren Laverne 10:00 – 13:00" or "Nick Grimshaw 07:00 - 10:00".
  */
-const PRESENTER_TIME_RANGE_RE = /\b\d{1,2}[:.]\d{2}\s*[–—-]\s*\d{1,2}[:.]\d{2}\b/;
+const PRESENTER_TIME_RANGE_RE = /\b(\d{1,2})[:.](\d{2})\s*[–—-]\s*(\d{1,2})[:.](\d{2})\b/;
+
+export interface ParsedPresenterShow {
+  /** Presenter or show title without the time slot, e.g. "Lauren Laverne" */
+  presenter: string;
+  /** Normalised slot string, e.g. "10:00 – 13:00" */
+  slot: string;
+  /** Full display label, e.g. "Lauren Laverne 10:00 – 13:00" */
+  show: string;
+  /** Start time in minutes since midnight (Europe/London, 0–1439) */
+  start_minutes: number;
+  /** End time in minutes since midnight (Europe/London, 0–1439) */
+  end_minutes: number;
+}
+
+const UK_TIME_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/London",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/**
+ * Parse a presenter + time-range string such as "Lauren Laverne 10:00 – 13:00".
+ */
+export function parsePresenterShow(artist: string | null | undefined): ParsedPresenterShow | null {
+  const normalized = normalizeText(artist);
+  if (!normalized) return null;
+
+  const match = PRESENTER_TIME_RANGE_RE.exec(normalized);
+  if (!match) return null;
+
+  const startH = Number(match[1]);
+  const startM = Number(match[2]);
+  const endH = Number(match[3]);
+  const endM = Number(match[4]);
+
+  if (
+    startH > 23 ||
+    startM > 59 ||
+    endH > 24 ||
+    endM > 59 ||
+    (endH === 24 && endM > 0)
+  ) {
+    return null;
+  }
+
+  const presenter = normalized
+    .slice(0, match.index)
+    .replace(/[\s–—:-]+$/, "")
+    .trim();
+  if (!presenter) return null;
+
+  const slot = `${pad2(startH)}:${pad2(startM)} – ${pad2(endH)}:${pad2(endM)}`;
+  const start_minutes = startH * 60 + startM;
+  const end_minutes = endH === 24 ? 0 : endH * 60 + endM;
+
+  return {
+    presenter,
+    slot,
+    show: `${presenter} ${slot}`,
+    start_minutes,
+    end_minutes,
+  };
+}
+
+/**
+ * Return minutes since midnight in Europe/London (GMT/BST) for a Unix timestamp (seconds).
+ */
+export function ukMinutesOfDay(unixSeconds: number): number {
+  const parts = UK_TIME_FORMATTER.formatToParts(new Date(unixSeconds * 1000));
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0") % 24;
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+  return hour * 60 + minute;
+}
+
+/**
+ * Check whether a listen timestamp falls within a presenter show's UK time slot
+ * near when that presenter link was observed on the same station.
+ */
+export function isTimestampInShowWindow(
+  listenSec: number,
+  showSeenAtSec: number,
+  startMinutes: number,
+  endMinutes: number,
+  graceMinutes = 5,
+): boolean {
+  // Must be within 5 hours of when the presenter link was actually seen (same broadcast)
+  if (Math.abs(listenSec - showSeenAtSec) > 5 * 3600) {
+    return false;
+  }
+
+  const mins = ukMinutesOfDay(listenSec);
+  if (startMinutes < endMinutes) {
+    return mins >= startMinutes - graceMinutes && mins <= endMinutes + graceMinutes;
+  }
+
+  // Overnight show (e.g. 22:00 – 01:00 or 23:00 – 00:00)
+  return mins >= startMinutes - graceMinutes || mins <= endMinutes + graceMinutes;
+}
 
 /**
  * Matches BBC Sounds rewind pseudo-tracks, e.g. "« Rewound to 09:14".

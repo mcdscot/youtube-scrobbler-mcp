@@ -230,6 +230,7 @@ function formatListenItem(row: ListenRow, referenceStartSec?: number) {
     ...(row.duration_ms !== null ? { duration_seconds: Math.round(row.duration_ms / 1000) } : {}),
     source,
     station: row.station ?? null,
+    show: row.show ?? null,
     is_presenter_link: Boolean(row.is_presenter_link),
   };
 }
@@ -292,6 +293,7 @@ async function executeTool(
                 nowPlaying.media_player ??
                 null,
               station: nowPlaying.station ?? null,
+              show: nowPlaying.show ?? null,
               is_presenter_link: Boolean(nowPlaying.is_presenter_link),
             }
           : null,

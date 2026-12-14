@@ -5,12 +5,19 @@ import {
   getListenTimeBounds,
   getRecentListens,
   insertListens,
+  resolveShowForListen,
   upsertNowPlaying,
+  upsertStationShow,
   type ListenInput,
   type ListenRow,
   type NowPlayingInput,
 } from "./db";
-import { deriveListenMetadata } from "./metadata";
+import {
+  deriveListenMetadata,
+  isTimestampInShowWindow,
+  parsePresenterShow,
+  type ParsedPresenterShow,
+} from "./metadata";
 import { getNowPlayingHubStub } from "./now-playing-hub";
 
 const MAX_BODY_BYTES = 512 * 1024; // 512 KiB cap to protect Worker memory
@@ -257,6 +264,34 @@ export async function handleListenBrainzRequest(
         music_service: musicService,
         music_service_name: musicServiceName,
       });
+
+      // Presenter links update the active radio show without replacing the playing song
+      if (derived.is_presenter_link) {
+        const parsedShow = derived.station ? parsePresenterShow(meta.artist_name) : null;
+        if (derived.station && parsedShow) {
+          await upsertStationShow(env.DB, derived.station, parsedShow, nowSec);
+          try {
+            await getNowPlayingHubStub(env).publishShowUpdated(derived.station, parsedShow.show);
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                event: "now_playing_show_broadcast_failed",
+                error: err instanceof Error ? err.message : "Unknown error",
+              }),
+            );
+          }
+        }
+        console.log(
+          JSON.stringify({
+            event: "scrobble_playing_now_presenter_link",
+            station: derived.station,
+            show: parsedShow?.show ?? null,
+          }),
+        );
+        return Response.json({ status: "ok" });
+      }
+
+      const activeShow = await resolveShowForListen(env.DB, derived.station, nowSec);
       const nowPlayingItem: NowPlayingInput = {
         updated_at: nowSec,
         artist_name: meta.artist_name,
@@ -268,7 +303,8 @@ export async function handleListenBrainzRequest(
         music_service_name: musicServiceName,
         source: derived.source,
         station: derived.station,
-        is_presenter_link: derived.is_presenter_link,
+        show: activeShow,
+        is_presenter_link: false,
       };
       await upsertNowPlaying(env.DB, nowPlayingItem);
 
@@ -288,6 +324,8 @@ export async function handleListenBrainzRequest(
     }
 
     const rows: ListenInput[] = [];
+    const batchShowAnchors: Array<ParsedPresenterShow & { station: string; seenAt: number }> = [];
+
     for (const item of rawBody.payload) {
       if (!isRecord(item)) {
         return jsonError(400, "Each listen item must be an object.");
@@ -323,6 +361,15 @@ export async function handleListenBrainzRequest(
         music_service_name: musicServiceName,
       });
 
+      let show: string | null = null;
+      if (derived.is_presenter_link && derived.station) {
+        const parsedShow = parsePresenterShow(meta.artist_name);
+        if (parsedShow) {
+          show = parsedShow.show;
+          batchShowAnchors.push({ station: derived.station, seenAt: listenedAt, ...parsedShow });
+        }
+      }
+
       rows.push({
         listened_at: listenedAt,
         artist_name: meta.artist_name,
@@ -340,15 +387,39 @@ export async function handleListenBrainzRequest(
         additional_info: info ? JSON.stringify(info) : null,
         source: derived.source,
         station: derived.station,
+        show,
         is_presenter_link: derived.is_presenter_link,
       });
     }
 
+    // Persist any presenter show anchors first, then resolve `show` for music tracks
+    for (const anchor of batchShowAnchors) {
+      await upsertStationShow(env.DB, anchor.station, anchor, anchor.seenAt);
+    }
+
+    for (const row of rows) {
+      if (row.station && !row.show) {
+        const batchMatch = batchShowAnchors.find(
+          (a) =>
+            a.station === row.station &&
+            isTimestampInShowWindow(row.listened_at, a.seenAt, a.start_minutes, a.end_minutes),
+        );
+        row.show =
+          batchMatch?.show ?? (await resolveShowForListen(env.DB, row.station, row.listened_at));
+      }
+    }
+
     const { inserted, duplicates } = await insertListens(env.DB, rows);
 
-    if (inserted > 0) {
+    if (inserted > 0 || batchShowAnchors.length > 0) {
       try {
-        await getNowPlayingHubStub(env).publishListensUpdated();
+        const hub = getNowPlayingHubStub(env);
+        const latestAnchor = batchShowAnchors[batchShowAnchors.length - 1];
+        if (latestAnchor) {
+          await hub.publishShowUpdated(latestAnchor.station, latestAnchor.show);
+        } else {
+          await hub.publishListensUpdated();
+        }
       } catch (err) {
         console.error(
           JSON.stringify({

@@ -1,4 +1,9 @@
-import { deriveListenMetadata } from "./metadata";
+import {
+  deriveListenMetadata,
+  isTimestampInShowWindow,
+  parsePresenterShow,
+  type ParsedPresenterShow,
+} from "./metadata";
 
 export interface ListenInput {
   listened_at: number;
@@ -17,6 +22,7 @@ export interface ListenInput {
   additional_info: string | null;
   source?: string | null;
   station?: string | null;
+  show?: string | null;
   is_presenter_link?: boolean;
 }
 
@@ -38,6 +44,7 @@ export interface ListenRow {
   additional_info: string | null;
   source: string | null;
   station: string | null;
+  show: string | null;
   is_presenter_link: number;
   created_at: number;
 }
@@ -53,6 +60,7 @@ export interface NowPlayingInput {
   music_service_name: string | null;
   source?: string | null;
   station?: string | null;
+  show?: string | null;
   is_presenter_link?: boolean;
 }
 
@@ -68,7 +76,18 @@ export interface NowPlayingRow {
   music_service_name: string | null;
   source: string | null;
   station: string | null;
+  show: string | null;
   is_presenter_link: number;
+}
+
+export interface StationShowRow {
+  station: string;
+  show: string;
+  presenter: string;
+  slot: string;
+  start_minutes: number;
+  end_minutes: number;
+  updated_at: number;
 }
 
 export interface RankedItem {
@@ -99,7 +118,7 @@ const LISTEN_SELECT_COLUMNS = `
   id, listened_at, artist_name, track_name, release_name,
   duration_ms, media_player, music_service, music_service_name,
   submission_client, origin_url, recording_mbid, release_mbid,
-  artist_mbids, additional_info, source, station, is_presenter_link, created_at
+  artist_mbids, additional_info, source, station, show, is_presenter_link, created_at
 `;
 
 const INSERT_LISTEN_SQL = `
@@ -120,8 +139,9 @@ INSERT OR IGNORE INTO listens (
   additional_info,
   source,
   station,
+  show,
   is_presenter_link
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
 export async function insertListens(
@@ -139,6 +159,12 @@ export async function insertListens(
     const station = item.station !== undefined ? item.station : derived.station;
     const isPresenterLink =
       item.is_presenter_link !== undefined ? item.is_presenter_link : derived.is_presenter_link;
+    const show =
+      item.show !== undefined
+        ? item.show
+        : isPresenterLink
+          ? parsePresenterShow(item.artist_name)?.show ?? null
+          : null;
 
     return stmt.bind(
       item.listened_at,
@@ -157,6 +183,7 @@ export async function insertListens(
       item.additional_info,
       source,
       station,
+      show,
       isPresenterLink ? 1 : 0,
     );
   });
@@ -179,14 +206,15 @@ export async function upsertNowPlaying(
   const station = item.station !== undefined ? item.station : derived.station;
   const isPresenterLink =
     item.is_presenter_link !== undefined ? item.is_presenter_link : derived.is_presenter_link;
+  const show = item.show !== undefined ? item.show : null;
 
   await db
     .prepare(
       `INSERT INTO now_playing (
          id, updated_at, artist_name, track_name, release_name,
          duration_ms, media_player, music_service, music_service_name,
-         source, station, is_presenter_link
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         source, station, show, is_presenter_link
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          updated_at = excluded.updated_at,
          artist_name = excluded.artist_name,
@@ -198,6 +226,7 @@ export async function upsertNowPlaying(
          music_service_name = excluded.music_service_name,
          source = excluded.source,
          station = excluded.station,
+         show = excluded.show,
          is_presenter_link = excluded.is_presenter_link`,
     )
     .bind(
@@ -211,9 +240,97 @@ export async function upsertNowPlaying(
       item.music_service_name,
       source,
       station,
+      show,
       isPresenterLink ? 1 : 0,
     )
     .run();
+}
+
+export async function upsertStationShow(
+  db: D1Database,
+  station: string,
+  parsed: ParsedPresenterShow,
+  updatedAtSec: number,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO station_shows (
+         station, show, presenter, slot, start_minutes, end_minutes, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(station) DO UPDATE SET
+         show = excluded.show,
+         presenter = excluded.presenter,
+         slot = excluded.slot,
+         start_minutes = excluded.start_minutes,
+         end_minutes = excluded.end_minutes,
+         updated_at = excluded.updated_at
+       WHERE excluded.updated_at >= station_shows.updated_at`,
+    )
+    .bind(
+      station,
+      parsed.show,
+      parsed.presenter,
+      parsed.slot,
+      parsed.start_minutes,
+      parsed.end_minutes,
+      updatedAtSec,
+    )
+    .run();
+
+  // Retroactively tag recent untagged listens on the same station within this show window
+  const windowStart = Math.max(0, updatedAtSec - 4 * 3600);
+  const windowEnd = updatedAtSec + 3600;
+  const { results: recent } = await db
+    .prepare(
+      `SELECT id, listened_at FROM listens
+       WHERE station = ? AND show IS NULL
+         AND listened_at >= ? AND listened_at <= ?`,
+    )
+    .bind(station, windowStart, windowEnd)
+    .all<{ id: number; listened_at: number }>();
+
+  const toUpdate = recent.filter((r) =>
+    isTimestampInShowWindow(r.listened_at, updatedAtSec, parsed.start_minutes, parsed.end_minutes),
+  );
+  if (toUpdate.length > 0) {
+    const stmt = db.prepare(`UPDATE listens SET show = ? WHERE id = ?`);
+    await db.batch(toUpdate.map((r) => stmt.bind(parsed.show, r.id)));
+  }
+
+  // Also tag active now_playing row if it is on the same station within this show window
+  const np = await db
+    .prepare(`SELECT updated_at, station, show FROM now_playing WHERE id = 1`)
+    .first<{ updated_at: number; station: string | null; show: string | null }>();
+  if (
+    np &&
+    np.station === station &&
+    np.show !== parsed.show &&
+    isTimestampInShowWindow(np.updated_at, updatedAtSec, parsed.start_minutes, parsed.end_minutes)
+  ) {
+    await db
+      .prepare(`UPDATE now_playing SET show = ? WHERE id = 1`)
+      .bind(parsed.show)
+      .run();
+  }
+}
+
+export async function resolveShowForListen(
+  db: D1Database,
+  station: string | null,
+  listenSec: number,
+): Promise<string | null> {
+  if (!station) return null;
+  const row = await db
+    .prepare(
+      `SELECT station, show, presenter, slot, start_minutes, end_minutes, updated_at
+       FROM station_shows WHERE station = ?`,
+    )
+    .bind(station)
+    .first<StationShowRow>();
+  if (!row) return null;
+  return isTimestampInShowWindow(listenSec, row.updated_at, row.start_minutes, row.end_minutes)
+    ? row.show
+    : null;
 }
 
 export async function getNowPlaying(
@@ -225,7 +342,7 @@ export async function getNowPlaying(
     .prepare(
       `SELECT id, updated_at, artist_name, track_name, release_name,
               duration_ms, media_player, music_service, music_service_name,
-              source, station, is_presenter_link
+              source, station, show, is_presenter_link
        FROM now_playing
        WHERE id = 1 AND updated_at >= ?`,
     )
@@ -269,7 +386,7 @@ export async function getListensInWindow(
 export async function getRecentListens(
   db: D1Database,
   limit: number,
-  options?: { minTs?: number; maxTs?: number },
+  options?: { minTs?: number; maxTs?: number; excludePresenterLinks?: boolean },
 ): Promise<ListenRow[]> {
   const conditions: string[] = [];
   const params: Array<number> = [];
@@ -281,6 +398,9 @@ export async function getRecentListens(
   if (options?.maxTs !== undefined) {
     conditions.push("listened_at < ?");
     params.push(options.maxTs);
+  }
+  if (options?.excludePresenterLinks) {
+    conditions.push("COALESCE(is_presenter_link, 0) = 0");
   }
 
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -332,9 +452,9 @@ export async function searchListens(
 ): Promise<ListenRow[]> {
   const like = `%${escapeLikePattern(query)}%`;
   const conditions = [
-    "(artist_name LIKE ? ESCAPE '\\' OR track_name LIKE ? ESCAPE '\\' OR COALESCE(release_name, '') LIKE ? ESCAPE '\\' OR COALESCE(station, '') LIKE ? ESCAPE '\\')",
+    "(artist_name LIKE ? ESCAPE '\\' OR track_name LIKE ? ESCAPE '\\' OR COALESCE(release_name, '') LIKE ? ESCAPE '\\' OR COALESCE(station, '') LIKE ? ESCAPE '\\' OR COALESCE(show, '') LIKE ? ESCAPE '\\')",
   ];
-  const params: Array<string | number> = [like, like, like, like];
+  const params: Array<string | number> = [like, like, like, like, like];
 
   if (options?.startSec !== undefined) {
     conditions.push("listened_at >= ?");
@@ -467,21 +587,56 @@ export async function getListeningStats(
   };
 }
 
+interface ShowAnchor extends ParsedPresenterShow {
+  station: string;
+  seen_at: number;
+}
+
+function findBestShowMatch(
+  anchors: ShowAnchor[],
+  station: string | null,
+  listenSec: number,
+): string | null {
+  if (!station) return null;
+  let best: ShowAnchor | null = null;
+  let bestDist = Infinity;
+
+  for (const anchor of anchors) {
+    if (anchor.station !== station) continue;
+    if (
+      isTimestampInShowWindow(
+        listenSec,
+        anchor.seen_at,
+        anchor.start_minutes,
+        anchor.end_minutes,
+      )
+    ) {
+      const dist = Math.abs(listenSec - anchor.seen_at);
+      if (dist < bestDist) {
+        best = anchor;
+        bestDist = dist;
+      }
+    }
+  }
+  return best?.show ?? null;
+}
+
 /**
- * Idempotently re-derive `source`, `station`, and `is_presenter_link` for all
- * stored listens and `now_playing`. Only updates rows whose derived values differ,
- * so running this multiple times is safe and makes zero writes on subsequent runs.
+ * Idempotently re-derive `source`, `station`, `show`, and `is_presenter_link` for all
+ * stored listens, `station_shows`, and `now_playing`. Only updates rows whose derived
+ * values differ, so running this multiple times makes zero writes on subsequent runs.
  */
 export async function backfillDerivedMetadata(db: D1Database): Promise<BackfillResult> {
   const { results: listens } = await db
     .prepare(
-      `SELECT id, artist_name, track_name, release_name,
+      `SELECT id, listened_at, artist_name, track_name, release_name,
               media_player, music_service, music_service_name,
-              source, station, is_presenter_link
+              source, station, show, is_presenter_link
        FROM listens`,
     )
     .all<{
       id: number;
+      listened_at: number;
       artist_name: string;
       track_name: string;
       release_name: string | null;
@@ -490,29 +645,94 @@ export async function backfillDerivedMetadata(db: D1Database): Promise<BackfillR
       music_service_name: string | null;
       source: string | null;
       station: string | null;
+      show: string | null;
       is_presenter_link: number;
     }>();
 
+  // First pass: derive metadata and collect presenter-link show anchors per station
+  const derivedRows = listens.map((row) => ({
+    row,
+    derived: deriveListenMetadata(row),
+  }));
+
+  const anchors: ShowAnchor[] = [];
+  const latestByStation = new Map<string, ShowAnchor>();
+
+  for (const { row, derived } of derivedRows) {
+    if (derived.station && derived.is_presenter_link) {
+      const parsed = parsePresenterShow(row.artist_name);
+      if (parsed) {
+        const anchor: ShowAnchor = {
+          station: derived.station,
+          seen_at: row.listened_at,
+          ...parsed,
+        };
+        anchors.push(anchor);
+        const existingLatest = latestByStation.get(derived.station);
+        if (!existingLatest || anchor.seen_at > existingLatest.seen_at) {
+          latestByStation.set(derived.station, anchor);
+        }
+      }
+    }
+  }
+
+  for (const anchor of latestByStation.values()) {
+    await db
+      .prepare(
+        `INSERT INTO station_shows (
+           station, show, presenter, slot, start_minutes, end_minutes, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(station) DO UPDATE SET
+           show = excluded.show,
+           presenter = excluded.presenter,
+           slot = excluded.slot,
+           start_minutes = excluded.start_minutes,
+           end_minutes = excluded.end_minutes,
+           updated_at = excluded.updated_at
+         WHERE excluded.updated_at > station_shows.updated_at`,
+      )
+      .bind(
+        anchor.station,
+        anchor.show,
+        anchor.presenter,
+        anchor.slot,
+        anchor.start_minutes,
+        anchor.end_minutes,
+        anchor.seen_at,
+      )
+      .run();
+  }
+
   const updateListenStmt = db.prepare(
-    `UPDATE listens SET source = ?, station = ?, is_presenter_link = ? WHERE id = ?`,
+    `UPDATE listens SET source = ?, station = ?, show = ?, is_presenter_link = ? WHERE id = ?`,
   );
 
   const pendingUpdates: D1PreparedStatement[] = [];
-  for (const row of listens) {
-    const derived = deriveListenMetadata(row);
+  for (const { row, derived } of derivedRows) {
     const derivedPresenterInt = derived.is_presenter_link ? 1 : 0;
+    const derivedShow = derived.is_presenter_link
+      ? parsePresenterShow(row.artist_name)?.show ??
+        findBestShowMatch(anchors, derived.station, row.listened_at)
+      : findBestShowMatch(anchors, derived.station, row.listened_at);
+
     if (
       (row.source ?? null) !== derived.source ||
       (row.station ?? null) !== derived.station ||
+      (row.show ?? null) !== derivedShow ||
       (row.is_presenter_link ?? 0) !== derivedPresenterInt
     ) {
       pendingUpdates.push(
-        updateListenStmt.bind(derived.source, derived.station, derivedPresenterInt, row.id),
+        updateListenStmt.bind(
+          derived.source,
+          derived.station,
+          derivedShow,
+          derivedPresenterInt,
+          row.id,
+        ),
       );
     }
   }
 
-  // Batch in chunks of 100 statements to stay well within D1 batch limits
   const BATCH_SIZE = 100;
   for (let i = 0; i < pendingUpdates.length; i += BATCH_SIZE) {
     await db.batch(pendingUpdates.slice(i, i + BATCH_SIZE));
@@ -521,13 +741,14 @@ export async function backfillDerivedMetadata(db: D1Database): Promise<BackfillR
   let updatedNowPlaying = 0;
   const np = await db
     .prepare(
-      `SELECT id, artist_name, track_name, release_name,
+      `SELECT id, updated_at, artist_name, track_name, release_name,
               media_player, music_service, music_service_name,
-              source, station, is_presenter_link
+              source, station, show, is_presenter_link
        FROM now_playing WHERE id = 1`,
     )
     .first<{
       id: number;
+      updated_at: number;
       artist_name: string;
       track_name: string;
       release_name: string | null;
@@ -536,22 +757,28 @@ export async function backfillDerivedMetadata(db: D1Database): Promise<BackfillR
       music_service_name: string | null;
       source: string | null;
       station: string | null;
+      show: string | null;
       is_presenter_link: number;
     }>();
 
   if (np) {
     const derived = deriveListenMetadata(np);
     const derivedPresenterInt = derived.is_presenter_link ? 1 : 0;
+    const derivedShow =
+      findBestShowMatch(anchors, derived.station, np.updated_at) ??
+      (await resolveShowForListen(db, derived.station, np.updated_at));
+
     if (
       (np.source ?? null) !== derived.source ||
       (np.station ?? null) !== derived.station ||
+      (np.show ?? null) !== derivedShow ||
       (np.is_presenter_link ?? 0) !== derivedPresenterInt
     ) {
       await db
         .prepare(
-          `UPDATE now_playing SET source = ?, station = ?, is_presenter_link = ? WHERE id = 1`,
+          `UPDATE now_playing SET source = ?, station = ?, show = ?, is_presenter_link = ? WHERE id = 1`,
         )
-        .bind(derived.source, derived.station, derivedPresenterInt)
+        .bind(derived.source, derived.station, derivedShow, derivedPresenterInt)
         .run();
       updatedNowPlaying = 1;
     }

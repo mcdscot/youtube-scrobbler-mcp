@@ -13,7 +13,7 @@ const DEFAULT_NOW_PLAYING_TTL_SEC = 600; // 10 minutes
 const MIN_NOW_PLAYING_TTL_SEC = 120; // 2 minutes
 const MAX_NOW_PLAYING_TTL_SEC = 900; // 15 minutes
 const RECENT_LISTENS_LIMIT = 10;
-const STATE_SCHEMA_VERSION = 2;
+const STATE_SCHEMA_VERSION = 3;
 
 export interface LiveTrack {
   artist_name: string;
@@ -25,6 +25,7 @@ export interface LiveTrack {
   music_service_name: string | null;
   source: string | null;
   station: string | null;
+  show: string | null;
   is_presenter_link: boolean;
 }
 
@@ -74,6 +75,7 @@ function toLiveNowPlaying(row: NowPlayingInput | NowPlayingRow): LiveNowPlaying 
     music_service_name: row.music_service_name,
     source,
     station,
+    show: row.show ?? null,
     is_presenter_link: isPresenterLink,
     updated_at: row.updated_at,
     updated_at_iso: formatIsoUtc(row.updated_at),
@@ -92,6 +94,7 @@ function toLiveRecentListen(row: ListenRow): LiveRecentListen {
     music_service_name: row.music_service_name,
     source: row.source ?? derived.source,
     station: row.station ?? derived.station,
+    show: row.show ?? null,
     is_presenter_link:
       row.is_presenter_link !== undefined
         ? Boolean(row.is_presenter_link)
@@ -171,10 +174,11 @@ export class NowPlayingHub extends DurableObject<Env> {
 
     const [nowPlayingRow, recentRows] = await Promise.all([
       getNowPlaying(this.env.DB, DEFAULT_NOW_PLAYING_TTL_SEC),
-      getRecentListens(this.env.DB, RECENT_LISTENS_LIMIT),
+      getRecentListens(this.env.DB, RECENT_LISTENS_LIMIT, { excludePresenterLinks: true }),
     ]);
 
-    const nowPlaying = nowPlayingRow ? toLiveNowPlaying(nowPlayingRow) : null;
+    const nowPlaying =
+      nowPlayingRow && !nowPlayingRow.is_presenter_link ? toLiveNowPlaying(nowPlayingRow) : null;
     const expiresAt = nowPlaying
       ? computeExpirySec(nowPlaying.updated_at, nowPlaying.duration_ms)
       : null;
@@ -260,11 +264,29 @@ export class NowPlayingHub extends DurableObject<Env> {
   async publishListensUpdated(): Promise<void> {
     const [state, recentRows] = await Promise.all([
       this.ensureHydrated(),
-      getRecentListens(this.env.DB, RECENT_LISTENS_LIMIT),
+      getRecentListens(this.env.DB, RECENT_LISTENS_LIMIT, { excludePresenterLinks: true }),
     ]);
 
     const nowSec = Math.floor(Date.now() / 1000);
     this.pruneExpired(state, nowSec);
+    state.recent_listens = recentRows.map(toLiveRecentListen);
+    this.writeStoredState(state);
+
+    const message = JSON.stringify(this.buildSnapshot(state, "update"));
+    this.broadcastMessage(message);
+  }
+
+  async publishShowUpdated(station: string, show: string): Promise<void> {
+    const [state, recentRows] = await Promise.all([
+      this.ensureHydrated(),
+      getRecentListens(this.env.DB, RECENT_LISTENS_LIMIT, { excludePresenterLinks: true }),
+    ]);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.pruneExpired(state, nowSec);
+    if (state.now_playing && state.now_playing.station === station) {
+      state.now_playing.show = show;
+    }
     state.recent_listens = recentRows.map(toLiveRecentListen);
     this.writeStoredState(state);
 
