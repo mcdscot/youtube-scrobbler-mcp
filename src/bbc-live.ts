@@ -20,6 +20,7 @@ export const BBC_LIVE_STATIONS: readonly BbcStationConfig[] = [
 ];
 
 const RMS_BASE_URL = "https://rms.api.bbc.co.uk/v2";
+const RMS_USER_AGENT = "music-scrobble-mcp/1.0 (+https://mcp.scot)";
 const LOOKUP_TIMEOUT_MS = 2500;
 const SEGMENTS_LIMIT = 5;
 
@@ -127,12 +128,18 @@ async function fetchJsonWithCache<T>(
 ): Promise<T | null> {
   const init: RequestInit & { cf?: { cacheTtl: number; cacheEverything: boolean } } = {
     method: "GET",
-    headers: { Accept: "application/json" },
+    headers: {
+      Accept: "application/json",
+      "User-Agent": RMS_USER_AGENT,
+    },
     signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
     cf: { cacheTtl: cacheTtlSeconds, cacheEverything: true },
   };
   const res = await fetcher(url, init);
-  if (!res.ok) return null;
+  if (!res.ok) {
+    console.warn(JSON.stringify({ event: "bbc_rms_http_error", url, status: res.status }));
+    return null;
+  }
   return (await res.json()) as T;
 }
 
