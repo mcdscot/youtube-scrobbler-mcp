@@ -869,4 +869,100 @@ describe("music-scrobble-mcp Worker", () => {
     );
     expect(noMatch).toBeNull();
   });
+
+  it("deduplicates mid-track source handoffs while keeping genuine later replays", async () => {
+    const startTs = Math.floor(Date.parse("2026-12-14T13:34:00Z") / 1000);
+
+    // 1. Start track on BBC Sounds (bare metadata)
+    const first = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "single",
+        payload: [
+          {
+            listened_at: startTs,
+            track_metadata: {
+              artist_name: "Brand Nubian",
+              track_name: "All for One",
+              additional_info: { media_player: "BBC Sounds" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(first.status).toBe(200);
+
+    // 2. Switch to Sonos 150s later on the same track -> deduplicated, enriches station on existing row
+    const handoff = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "single",
+        payload: [
+          {
+            listened_at: startTs + 150,
+            track_metadata: {
+              artist_name: "Brand Nubian",
+              track_name: "All for One",
+              release_name: "Radio 6 Music",
+              additional_info: { media_player: "Sonos" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(handoff.status).toBe(200);
+
+    // 3. Genuine replay 10 minutes later -> counted as a second listen
+    const replay = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "single",
+        payload: [
+          {
+            listened_at: startTs + 600,
+            track_metadata: {
+              artist_name: "Brand Nubian",
+              track_name: "All for One",
+              release_name: "Radio 6 Music",
+              additional_info: { media_player: "Sonos" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(replay.status).toBe(200);
+
+    const searchRes = await mcpRequest({
+      jsonrpc: "2.0",
+      id: 201,
+      method: "tools/call",
+      params: {
+        name: "search_listens",
+        arguments: { query: "Brand Nubian" },
+      },
+    });
+    const searchData = JSON.parse(
+      (
+        (await parseMcpResponse(searchRes)).result as {
+          content: Array<{ text: string }>;
+        }
+      ).content[0]!.text,
+    ) as { count: number; tracks: Array<{ station: string | null; source: string | null }> };
+
+    expect(searchData.count).toBe(2);
+    // Original BBC Sounds row was enriched with BBC 6 Music from the handoff
+    expect(searchData.tracks.every((t) => t.station === "BBC 6 Music")).toBe(true);
+  });
 });

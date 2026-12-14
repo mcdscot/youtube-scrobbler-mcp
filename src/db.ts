@@ -144,6 +144,16 @@ INSERT OR IGNORE INTO listens (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
+const RADIO_HANDOFF_DEDUP_SEC = 300; // 5 minutes for live radio / unknown-duration tracks
+
+function computeHandoffDedupWindowSec(durationMs: number | null): number {
+  if (durationMs !== null && durationMs > 0) {
+    // Allow genuine full replays while still catching mid-track device handoffs
+    return Math.min(Math.max(Math.floor((durationMs / 1000) * 0.75), 60), 300);
+  }
+  return RADIO_HANDOFF_DEDUP_SEC;
+}
+
 export async function insertListens(
   db: D1Database,
   items: ListenInput[],
@@ -152,8 +162,28 @@ export async function insertListens(
     return { inserted: 0, duplicates: 0 };
   }
 
-  const stmt = db.prepare(INSERT_LISTEN_SQL);
-  const statements = items.map((item) => {
+  const insertStmt = db.prepare(INSERT_LISTEN_SQL);
+  const findNearDupStmt = db.prepare(
+    `SELECT id, listened_at, release_name, source, station, show
+     FROM listens
+     WHERE artist_name = ? COLLATE NOCASE
+       AND track_name = ? COLLATE NOCASE
+       AND listened_at >= ? AND listened_at <= ?
+     ORDER BY ABS(listened_at - ?) ASC
+     LIMIT 1`,
+  );
+  const enrichDupStmt = db.prepare(
+    `UPDATE listens
+     SET release_name = COALESCE(release_name, ?),
+         source = COALESCE(source, ?),
+         station = COALESCE(station, ?),
+         show = COALESCE(show, ?)
+     WHERE id = ?`,
+  );
+
+  let inserted = 0;
+
+  for (const item of items) {
     const derived = deriveListenMetadata(item);
     const source = item.source !== undefined ? item.source : derived.source;
     const station = item.station !== undefined ? item.station : derived.station;
@@ -166,31 +196,64 @@ export async function insertListens(
           ? parsePresenterShow(item.artist_name)?.show ?? null
           : null;
 
-    return stmt.bind(
-      item.listened_at,
-      item.artist_name,
-      item.track_name,
-      item.release_name,
-      item.duration_ms,
-      item.media_player,
-      item.music_service,
-      item.music_service_name,
-      item.submission_client,
-      item.origin_url,
-      item.recording_mbid,
-      item.release_mbid,
-      item.artist_mbids,
-      item.additional_info,
-      source,
-      station,
-      show,
-      isPresenterLink ? 1 : 0,
-    );
-  });
+    // Suppress near-duplicate music scrobbles caused by mid-track source handoffs (e.g. BBC Sounds -> Sonos)
+    if (!isPresenterLink) {
+      const windowSec = computeHandoffDedupWindowSec(item.duration_ms);
+      const existing = await findNearDupStmt
+        .bind(
+          item.artist_name,
+          item.track_name,
+          item.listened_at - windowSec,
+          item.listened_at + windowSec,
+          item.listened_at,
+        )
+        .first<{
+          id: number;
+          listened_at: number;
+          release_name: string | null;
+          source: string | null;
+          station: string | null;
+          show: string | null;
+        }>();
 
-  const results = await db.batch(statements);
-  let inserted = 0;
-  for (const res of results) {
+      if (existing) {
+        const needsEnrich =
+          (!existing.release_name && item.release_name) ||
+          (!existing.source && source) ||
+          (!existing.station && station) ||
+          (!existing.show && show);
+        if (needsEnrich) {
+          await enrichDupStmt
+            .bind(item.release_name, source, station, show, existing.id)
+            .run();
+        }
+        continue;
+      }
+    }
+
+    const res = await insertStmt
+      .bind(
+        item.listened_at,
+        item.artist_name,
+        item.track_name,
+        item.release_name,
+        item.duration_ms,
+        item.media_player,
+        item.music_service,
+        item.music_service_name,
+        item.submission_client,
+        item.origin_url,
+        item.recording_mbid,
+        item.release_mbid,
+        item.artist_mbids,
+        item.additional_info,
+        source,
+        station,
+        show,
+        isPresenterLink ? 1 : 0,
+      )
+      .run();
+
     inserted += res.meta?.changes ?? 0;
   }
 
