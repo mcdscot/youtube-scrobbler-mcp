@@ -1,6 +1,9 @@
 import { extractAuthToken, verifySecret } from "./auth";
 import { handleListenBrainzRequest } from "./listenbrainz";
 import { handleMcpRequest } from "./mcp";
+import { getNowPlayingHubStub, NowPlayingHub } from "./now-playing-hub";
+
+export { NowPlayingHub };
 
 function withSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -28,6 +31,27 @@ export default {
             service: "music-scrobble-mcp",
           }),
         );
+      }
+
+      // Public read-only live Now Playing stream (WebSocket) and snapshot (JSON)
+      if (path === "/now-playing/ws") {
+        if (request.method !== "GET") {
+          return withSecurityHeaders(
+            Response.json({ error: "Method Not Allowed" }, { status: 405 }),
+          );
+        }
+        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+          return withSecurityHeaders(
+            Response.json({ error: "Expected Upgrade: websocket" }, { status: 426 }),
+          );
+        }
+        // Return the 101 WebSocket upgrade response directly without wrapping
+        return getNowPlayingHubStub(env).fetch(request);
+      }
+
+      if (path === "/now-playing/state" && request.method === "GET") {
+        const snapshot = await getNowPlayingHubStub(env).getSnapshot();
+        return withSecurityHeaders(Response.json(snapshot));
       }
 
       // ListenBrainz-compatible ingest API (authenticated with SCROBBLE_TOKEN)

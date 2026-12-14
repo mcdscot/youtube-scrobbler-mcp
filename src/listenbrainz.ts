@@ -8,7 +8,9 @@ import {
   upsertNowPlaying,
   type ListenInput,
   type ListenRow,
+  type NowPlayingInput,
 } from "./db";
+import { getNowPlayingHubStub } from "./now-playing-hub";
 
 const MAX_BODY_BYTES = 512 * 1024; // 512 KiB cap to protect Worker memory
 const MAX_BATCH_SIZE = 500;
@@ -243,7 +245,7 @@ export async function handleListenBrainzRequest(
       }
 
       const info = meta.additional_info;
-      await upsertNowPlaying(env.DB, {
+      const nowPlayingItem: NowPlayingInput = {
         updated_at: nowSec,
         artist_name: meta.artist_name,
         track_name: meta.track_name,
@@ -252,7 +254,19 @@ export async function handleListenBrainzRequest(
         media_player: optString(info?.media_player, 256),
         music_service: optString(info?.music_service, 256),
         music_service_name: optString(info?.music_service_name, 256),
-      });
+      };
+      await upsertNowPlaying(env.DB, nowPlayingItem);
+
+      try {
+        await getNowPlayingHubStub(env).publishNowPlaying(nowPlayingItem);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "now_playing_broadcast_failed",
+            error: err instanceof Error ? err.message : "Unknown error",
+          }),
+        );
+      }
 
       console.log(JSON.stringify({ event: "scrobble_playing_now" }));
       return Response.json({ status: "ok" });
@@ -303,6 +317,19 @@ export async function handleListenBrainzRequest(
 
     const { inserted, duplicates } = await insertListens(env.DB, rows);
 
+    if (inserted > 0) {
+      try {
+        await getNowPlayingHubStub(env).publishListensUpdated();
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "recent_listens_broadcast_failed",
+            error: err instanceof Error ? err.message : "Unknown error",
+          }),
+        );
+      }
+    }
+
     console.log(
       JSON.stringify({
         event: "scrobble_submitted",
@@ -348,6 +375,18 @@ export async function handleListenBrainzRequest(
       rawBody.listened_at,
       typeof rawBody.recording_msid === "string" ? rawBody.recording_msid : undefined,
     );
+    if (deleted > 0) {
+      try {
+        await getNowPlayingHubStub(env).publishListensUpdated();
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "recent_listens_broadcast_failed",
+            error: err instanceof Error ? err.message : "Unknown error",
+          }),
+        );
+      }
+    }
     console.log(JSON.stringify({ event: "scrobble_deleted", deleted }));
     return Response.json({ status: "ok" });
   }

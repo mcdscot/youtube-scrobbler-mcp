@@ -30,6 +30,20 @@
       "migrations_dir": "migrations"
     }
   ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NOW_PLAYING_HUB",
+        "class_name": "NowPlayingHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NowPlayingHub"]
+    }
+  ],
   "vars": {
     "LISTENER_USERNAME": "listener"
   },

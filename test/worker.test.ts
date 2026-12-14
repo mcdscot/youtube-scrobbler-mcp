@@ -349,4 +349,145 @@ describe("music-scrobble-mcp Worker", () => {
     expect(statsData.unique_artists).toBe(4);
     expect(statsData.top_artists[0]).toEqual({ artist_name: "Bicep", play_count: 2 });
   });
+
+  it("streams live now-playing updates and recent listens over WebSockets via NowPlayingHub", async () => {
+    // Non-upgrade request to /now-playing/ws returns 426
+    const nonUpgrade = await SELF.fetch("http://localhost/now-playing/ws");
+    expect(nonUpgrade.status).toBe(426);
+
+    // Connect a WebSocket client to the live hub
+    const wsRes = await SELF.fetch("http://localhost/now-playing/ws", {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(wsRes.status).toBe(101);
+    const ws = wsRes.webSocket;
+    expect(ws).toBeTruthy();
+    ws!.accept();
+
+    const received: Array<Record<string, unknown>> = [];
+    let resolveNext: ((msg: Record<string, unknown>) => void) | null = null;
+    const nextMessage = (): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        if (received.length > 0) {
+          resolve(received.shift()!);
+        } else {
+          resolveNext = resolve;
+        }
+      });
+
+    ws!.addEventListener("message", (event) => {
+      if (typeof event.data !== "string") return;
+      if (event.data === "pong") {
+        const msg = { type: "pong" };
+        if (resolveNext) {
+          const r = resolveNext;
+          resolveNext = null;
+          r(msg);
+        } else {
+          received.push(msg);
+        }
+        return;
+      }
+      const parsed = JSON.parse(event.data) as Record<string, unknown>;
+      if (resolveNext) {
+        const r = resolveNext;
+        resolveNext = null;
+        r(parsed);
+      } else {
+        received.push(parsed);
+      }
+    });
+
+    // 1. Initial snapshot arrives immediately on connect
+    const initial = await nextMessage();
+    expect(initial.type).toBe("snapshot");
+    expect(initial.viewers).toBe(1);
+
+    // 2. Keepalive ping receives auto-response pong
+    ws!.send("ping");
+    const pong = await nextMessage();
+    expect(pong.type).toBe("pong");
+
+    // 3. Submitting a playing_now scrobble pushes a live update to the socket
+    const playRes = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "playing_now",
+        payload: [
+          {
+            track_metadata: {
+              artist_name: "Boards of Canada",
+              track_name: "Dayvan Cowboy",
+              release_name: "The Campfire Headphase",
+              additional_info: {
+                duration_ms: 300000,
+                music_service_name: "YouTube Music",
+              },
+            },
+          },
+        ],
+      }),
+    });
+    expect(playRes.status).toBe(200);
+
+    const liveUpdate = await nextMessage();
+    expect(liveUpdate.type).toBe("update");
+    expect(liveUpdate.is_playing).toBe(true);
+    expect((liveUpdate.now_playing as { artist_name: string; track_name: string }).artist_name).toBe(
+      "Boards of Canada",
+    );
+    expect((liveUpdate.now_playing as { artist_name: string; track_name: string }).track_name).toBe(
+      "Dayvan Cowboy",
+    );
+
+    // 4. Submitting a completed single scrobble pushes updated recent_listens
+    const singleRes = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "single",
+        payload: [
+          {
+            listened_at: Math.floor(Date.now() / 1000),
+            track_metadata: {
+              artist_name: "Mogwai",
+              track_name: "Auto Rock",
+              release_name: "Mr Beast",
+            },
+          },
+        ],
+      }),
+    });
+    expect(singleRes.status).toBe(200);
+
+    const recentUpdate = await nextMessage();
+    expect(recentUpdate.type).toBe("update");
+    const recentList = recentUpdate.recent_listens as Array<{
+      artist_name: string;
+      track_name: string;
+    }>;
+    expect(recentList[0]?.artist_name).toBe("Mogwai");
+    expect(recentList[0]?.track_name).toBe("Auto Rock");
+
+    // 5. HTTP state snapshot endpoint matches
+    const stateRes = await SELF.fetch("http://localhost/now-playing/state");
+    expect(stateRes.status).toBe(200);
+    const stateJson = (await stateRes.json()) as {
+      is_playing: boolean;
+      now_playing: { track_name: string } | null;
+      recent_listens: Array<{ track_name: string }>;
+    };
+    expect(stateJson.is_playing).toBe(true);
+    expect(stateJson.now_playing?.track_name).toBe("Dayvan Cowboy");
+    expect(stateJson.recent_listens[0]?.track_name).toBe("Auto Rock");
+
+    ws!.close(1000, "done");
+  });
 });
