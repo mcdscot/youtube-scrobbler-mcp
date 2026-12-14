@@ -1,18 +1,20 @@
 # youtube-scrobbler-mcp
 
-A self-hosted, zero-runtime-dependency **Cloudflare Worker + D1** service that pairs:
+A self-hosted, zero-runtime-dependency **Cloudflare Worker + D1 + Durable Objects** service that pairs:
 
 1. **A private, ListenBrainz-compatible scrobble ingest API** (`/1/*`) for **Pano Scrobbler** on Android (works with YouTube Music, TIDAL, or any media player via Android's local media session — no Google/TIDAL credentials shared).
 2. **A read-only remote MCP server** (`/` and `/mcp`, Streamable HTTP JSON-RPC 2.0) built to correlate listening history with Garmin activity start/end timestamps.
+3. **A live Now Playing feed** (`/now-playing/ws` and `/now-playing/state`) backed by a SQLite Durable Object (`NowPlayingHub`) using Cloudflare's **WebSocket Hibernation API** to push track changes in real time on the Workers Free plan.
 
 > This is a **self-hosted** project — deploy your own instance to your own Cloudflare account and domain.
 
 ## Security Model
 
-- **Zero runtime npm dependencies** (no third-party supply-chain surface in the deployed Worker; ~23 KiB bundle).
+- **Zero runtime npm dependencies** (no third-party supply-chain surface in the deployed Worker; ~11 KiB gzipped).
 - **Strict privilege separation:**
   - `SCROBBLE_TOKEN` (`Authorization: Token <token>`) — write/ingest token for Pano Scrobbler on `/1/*`. Rejected on `/` and `/mcp`.
   - `MCP_TOKEN` (`Authorization: Bearer <token>`) — read-only token for MCP clients on `/` (and `/mcp`). Rejected on `/1/*`.
+- **Public read-only live feed isolation:** `/now-playing/ws` and `/now-playing/state` are intentionally unauthenticated for public dashboards and expose only sanitized track metadata (`artist_name`, `track_name`, `release_name`, `duration_ms`, player/service, and timestamps) — never tokens, raw `additional_info`, or internal database IDs.
 - **Constant-time verification:** All token checks hash both inputs with SHA-256 and compare using `crypto.subtle.timingSafeEqual`.
 - **Fail-closed & hardened:** Missing secrets fail closed, bounded request body readers prevent memory exhaustion, `Origin` header validation blocks cross-origin browser requests to the MCP endpoint, all D1 queries are parameterized, and responses include `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`.
 
@@ -88,6 +90,17 @@ Point your MCP client at your Worker's root URL (or `/mcp`):
 | `get_recent_listens` | Returns the most recent `N` tracks plus `now_playing` if active within the last 10 minutes. |
 | `search_listens` | Case-insensitive substring search across artist, track, and album, with optional time bounds. |
 | `get_listening_stats` | Total listens, unique artists/tracks, top artists/tracks, and breakdown by music service/player over an optional time window. |
+
+## Live Now Playing Stream
+
+The Worker exports a SQLite-backed Durable Object (`NowPlayingHub`, `new_sqlite_classes` — compatible with the Cloudflare Workers Free plan) that fans out track updates to connected dashboards without polling D1:
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/now-playing/ws` | `GET` (`Upgrade: websocket`) | Hibernatable WebSocket stream. Sends an immediate `"snapshot"` on connect (hydrating from D1 on cold start), pushes `"update"` frames whenever `/1/submit-listens` or `/1/delete-listen` changes state, and replies `"pong"` to `"ping"` at the edge without waking the Durable Object. |
+| `/now-playing/state` | `GET` | JSON snapshot of the current `now_playing` track, last 10 `recent_listens`, and live `viewers` count. |
+
+When a `playing_now` scrobble arrives, `NowPlayingHub` also schedules a Durable Object alarm (10 minutes by default, or track duration + 90s when available) so connected clients transition cleanly to an idle state when playback stops.
 
 ## Local Development & Tests
 
