@@ -1,4 +1,5 @@
 import { extractAuthToken, verifySecret } from "./auth";
+import { lookupBbcLiveListen } from "./bbc-live";
 import {
   deleteListen,
   getListenCount,
@@ -291,7 +292,37 @@ export async function handleListenBrainzRequest(
         return Response.json({ status: "ok" });
       }
 
-      const activeShow = await resolveShowForListen(env.DB, derived.station, nowSec);
+      let station = derived.station;
+      let activeShow = await resolveShowForListen(env.DB, station, nowSec);
+
+      if (
+        !station &&
+        derived.source?.toLowerCase() === "bbc sounds" &&
+        (env as Env & { BBC_LIVE_LOOKUP?: string }).BBC_LIVE_LOOKUP !== "false"
+      ) {
+        try {
+          const bbcMatch = await lookupBbcLiveListen({
+            artist_name: meta.artist_name,
+            track_name: meta.track_name,
+            listen_sec: nowSec,
+          });
+          if (bbcMatch) {
+            station = bbcMatch.station;
+            activeShow = bbcMatch.show;
+            if (bbcMatch.parsedShow) {
+              await upsertStationShow(env.DB, bbcMatch.station, bbcMatch.parsedShow, nowSec);
+            }
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "bbc_live_lookup_failed",
+              error: err instanceof Error ? err.message : "Unknown error",
+            }),
+          );
+        }
+      }
+
       const nowPlayingItem: NowPlayingInput = {
         updated_at: nowSec,
         artist_name: meta.artist_name,
@@ -302,7 +333,7 @@ export async function handleListenBrainzRequest(
         music_service: musicService,
         music_service_name: musicServiceName,
         source: derived.source,
-        station: derived.station,
+        station,
         show: activeShow,
         is_presenter_link: false,
       };
@@ -397,7 +428,40 @@ export async function handleListenBrainzRequest(
       await upsertStationShow(env.DB, anchor.station, anchor, anchor.seenAt);
     }
 
+    const bbcLookupEnabled =
+      (env as Env & { BBC_LIVE_LOOKUP?: string }).BBC_LIVE_LOOKUP !== "false";
+
     for (const row of rows) {
+      if (
+        !row.station &&
+        !row.is_presenter_link &&
+        row.source?.toLowerCase() === "bbc sounds" &&
+        bbcLookupEnabled &&
+        Math.abs(nowSec - row.listened_at) <= 20 * 60
+      ) {
+        try {
+          const bbcMatch = await lookupBbcLiveListen({
+            artist_name: row.artist_name,
+            track_name: row.track_name,
+            listen_sec: row.listened_at,
+          });
+          if (bbcMatch) {
+            row.station = bbcMatch.station;
+            row.show = bbcMatch.show;
+            if (bbcMatch.parsedShow) {
+              await upsertStationShow(env.DB, bbcMatch.station, bbcMatch.parsedShow, row.listened_at);
+            }
+          }
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "bbc_live_lookup_failed",
+              error: err instanceof Error ? err.message : "Unknown error",
+            }),
+          );
+        }
+      }
+
       if (row.station && !row.show) {
         const batchMatch = batchShowAnchors.find(
           (a) =>

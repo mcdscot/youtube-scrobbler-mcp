@@ -1,6 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { lookupBbcLiveListen } from "../src/bbc-live";
 import { backfillDerivedMetadata } from "../src/db";
 import { deriveListenMetadata, deriveStationFromAlbum } from "../src/metadata";
 
@@ -783,5 +784,70 @@ describe("music-scrobble-mcp Worker", () => {
     const secondBackfill = await backfillDerivedMetadata(env.DB);
     expect(secondBackfill.updated_listens).toBe(0);
     expect(secondBackfill.updated_now_playing).toBe(0);
+  });
+
+  it("matches live BBC Sounds tracks against BBC RMS segments and broadcast schedule", async () => {
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url = String(input);
+      if (url.includes("/services/bbc_6music/segments/latest")) {
+        return Response.json({
+          data: [
+            {
+              segment_type: "music",
+              titles: {
+                primary: "Camille Yarbrough",
+                secondary: "Take Yo' Praise",
+              },
+              offset: { now_playing: true },
+            },
+          ],
+        });
+      }
+      if (url.includes("/broadcasts/poll/bbc_6music")) {
+        return Response.json({
+          data: [
+            {
+              start: "2026-12-14T13:00:00Z",
+              end: "2026-12-14T16:00:00Z",
+              titles: { primary: "Craig Charles" },
+            },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    };
+
+    const listenSec = Math.floor(Date.parse("2026-12-14T13:19:00Z") / 1000);
+
+    // Matches live track (even with curly apostrophe) and resolves station + show slot
+    const match = await lookupBbcLiveListen(
+      {
+        artist_name: "Camille Yarbrough",
+        track_name: "Take Yo’ Praise",
+        listen_sec: listenSec,
+      },
+      mockFetch,
+    );
+    expect(match).toMatchObject({
+      station: "BBC 6 Music",
+      show: "Craig Charles 13:00 – 16:00",
+    });
+    expect(match?.parsedShow).toMatchObject({
+      presenter: "Craig Charles",
+      slot: "13:00 – 16:00",
+      start_minutes: 780,
+      end_minutes: 960,
+    });
+
+    // Non-matching on-demand / catch-up track returns null (no false positives)
+    const noMatch = await lookupBbcLiveListen(
+      {
+        artist_name: "Boards of Canada",
+        track_name: "Roygbiv",
+        listen_sec: listenSec,
+      },
+      mockFetch,
+    );
+    expect(noMatch).toBeNull();
   });
 });

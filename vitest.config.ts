@@ -17,6 +17,7 @@ export default defineConfig(async () => {
             TEST_MIGRATIONS: migrations,
             SCROBBLE_TOKEN: "test-scrobble-secret-token-1234",
             MCP_TOKEN: "test-mcp-readonly-token-5678",
+            BBC_LIVE_LOOKUP: "false",
           },
         },
       }),
