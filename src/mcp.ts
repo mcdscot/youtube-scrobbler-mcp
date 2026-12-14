@@ -124,7 +124,7 @@ const MCP_TOOLS = [
     name: "get_listening_stats",
     title: "Get Listening Stats",
     description:
-      "Return summary listening statistics (total listens, unique artists/tracks, top artists, top tracks, and music service breakdown), optionally filtered to a time window.",
+      "Return summary listening statistics (total listens, music listens, presenter links, unique artists/tracks, top artists, top tracks, source/service breakdown, and radio station breakdown), optionally filtered to a time window. Excludes radio presenter-link pseudo-tracks from top artists/tracks by default.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -143,6 +143,12 @@ const MCP_TOOLS = [
           maximum: 50,
           default: 10,
           description: "Number of top artists/tracks to include (1-50, default 10).",
+        },
+        include_presenter_links: {
+          type: "boolean",
+          default: false,
+          description:
+            "Set true to include radio presenter-link pseudo-tracks in top artists/tracks and unique counts (default false).",
         },
       },
     },
@@ -209,6 +215,9 @@ function parseTimestampArg(value: unknown, field: string): number {
 }
 
 function formatListenItem(row: ListenRow, referenceStartSec?: number) {
+  const source =
+    row.source ?? row.music_service_name ?? row.music_service ?? row.media_player ?? null;
+
   return {
     listened_at: row.listened_at,
     listened_at_iso: formatIsoUtc(row.listened_at),
@@ -219,12 +228,9 @@ function formatListenItem(row: ListenRow, referenceStartSec?: number) {
     track: row.track_name,
     ...(row.release_name ? { album: row.release_name } : {}),
     ...(row.duration_ms !== null ? { duration_seconds: Math.round(row.duration_ms / 1000) } : {}),
-    ...(row.music_service_name || row.music_service || row.media_player
-      ? {
-          source:
-            row.music_service_name ?? row.music_service ?? row.media_player ?? undefined,
-        }
-      : {}),
+    source,
+    station: row.station ?? null,
+    is_presenter_link: Boolean(row.is_presenter_link),
   };
 }
 
@@ -279,17 +285,14 @@ async function executeTool(
               artist: nowPlaying.artist_name,
               track: nowPlaying.track_name,
               ...(nowPlaying.release_name ? { album: nowPlaying.release_name } : {}),
-              ...(nowPlaying.music_service_name ||
-              nowPlaying.music_service ||
-              nowPlaying.media_player
-                ? {
-                    source:
-                      nowPlaying.music_service_name ??
-                      nowPlaying.music_service ??
-                      nowPlaying.media_player ??
-                      undefined,
-                  }
-                : {}),
+              source:
+                nowPlaying.source ??
+                nowPlaying.music_service_name ??
+                nowPlaying.music_service ??
+                nowPlaying.media_player ??
+                null,
+              station: nowPlaying.station ?? null,
+              is_presenter_link: Boolean(nowPlaying.is_presenter_link),
             }
           : null,
         count: rows.length,
@@ -328,8 +331,14 @@ async function executeTool(
         return toolError("Invalid window: end_time must be greater than or equal to start_time.");
       }
       const topLimit = parseIntArg(args.top_limit, 10, 1, 50, "top_limit");
+      const includePresenterLinks =
+        typeof args.include_presenter_links === "boolean" ? args.include_presenter_links : false;
 
-      const stats = await getListeningStats(env.DB, topLimit, { startSec, endSec });
+      const stats = await getListeningStats(env.DB, topLimit, {
+        startSec,
+        endSec,
+        includePresenterLinks,
+      });
       return toolOk({
         ...(startSec !== undefined || endSec !== undefined
           ? {

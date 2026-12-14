@@ -10,6 +10,7 @@ import {
   type ListenRow,
   type NowPlayingInput,
 } from "./db";
+import { deriveListenMetadata } from "./metadata";
 import { getNowPlayingHubStub } from "./now-playing-hub";
 
 const MAX_BODY_BYTES = 512 * 1024; // 512 KiB cap to protect Worker memory
@@ -245,15 +246,29 @@ export async function handleListenBrainzRequest(
       }
 
       const info = meta.additional_info;
+      const mediaPlayer = optString(info?.media_player, 256);
+      const musicService = optString(info?.music_service, 256);
+      const musicServiceName = optString(info?.music_service_name, 256);
+      const derived = deriveListenMetadata({
+        artist_name: meta.artist_name,
+        track_name: meta.track_name,
+        release_name: meta.release_name,
+        media_player: mediaPlayer,
+        music_service: musicService,
+        music_service_name: musicServiceName,
+      });
       const nowPlayingItem: NowPlayingInput = {
         updated_at: nowSec,
         artist_name: meta.artist_name,
         track_name: meta.track_name,
         release_name: meta.release_name,
         duration_ms: extractDurationMs(info),
-        media_player: optString(info?.media_player, 256),
-        music_service: optString(info?.music_service, 256),
-        music_service_name: optString(info?.music_service_name, 256),
+        media_player: mediaPlayer,
+        music_service: musicService,
+        music_service_name: musicServiceName,
+        source: derived.source,
+        station: derived.station,
+        is_presenter_link: derived.is_presenter_link,
       };
       await upsertNowPlaying(env.DB, nowPlayingItem);
 
@@ -296,6 +311,17 @@ export async function handleListenBrainzRequest(
 
       const info = meta.additional_info;
       const artistMbids = extractStringArray(info?.artist_mbids, 50, 128);
+      const mediaPlayer = optString(info?.media_player, 256);
+      const musicService = optString(info?.music_service, 256);
+      const musicServiceName = optString(info?.music_service_name, 256);
+      const derived = deriveListenMetadata({
+        artist_name: meta.artist_name,
+        track_name: meta.track_name,
+        release_name: meta.release_name,
+        media_player: mediaPlayer,
+        music_service: musicService,
+        music_service_name: musicServiceName,
+      });
 
       rows.push({
         listened_at: listenedAt,
@@ -303,15 +329,18 @@ export async function handleListenBrainzRequest(
         track_name: meta.track_name,
         release_name: meta.release_name,
         duration_ms: extractDurationMs(info),
-        media_player: optString(info?.media_player, 256),
-        music_service: optString(info?.music_service, 256),
-        music_service_name: optString(info?.music_service_name, 256),
+        media_player: mediaPlayer,
+        music_service: musicService,
+        music_service_name: musicServiceName,
         submission_client: optString(info?.submission_client, 256),
         origin_url: optString(info?.origin_url, 2048),
         recording_mbid: optString(info?.recording_mbid, 128),
         release_mbid: optString(info?.release_mbid, 128),
         artist_mbids: artistMbids ? JSON.stringify(artistMbids) : null,
         additional_info: info ? JSON.stringify(info) : null,
+        source: derived.source,
+        station: derived.station,
+        is_presenter_link: derived.is_presenter_link,
       });
     }
 

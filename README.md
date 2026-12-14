@@ -89,7 +89,13 @@ Point your MCP client at your Worker's root URL (or `/mcp`):
 | `get_listens_in_window` | Primary Garmin correlation tool. Pass `start_time` and `end_time` (ISO-8601 or Unix epoch) plus optional `buffer_seconds` (default `120`). Returns chronological tracks with exact timestamps and `offset_from_start` (e.g. `+04:12`). |
 | `get_recent_listens` | Returns the most recent `N` tracks plus `now_playing` if active within the last 10 minutes. |
 | `search_listens` | Case-insensitive substring search across artist, track, and album, with optional time bounds. |
-| `get_listening_stats` | Total listens, unique artists/tracks, top artists/tracks, and breakdown by music service/player over an optional time window. |
+| `get_listening_stats` | Total listens, music listens, presenter link count, unique artists/tracks, top artists/tracks (excluding radio presenter links by default), source breakdown (`by_service`), and radio station breakdown (`by_station`) over an optional time window. |
+
+Each listen returned by the read-only tools also includes derived additive fields while preserving the raw `album` metadata:
+
+- `source` (`string | null`) — explicit `media_player` / music service when supplied (e.g. `"YouTube Music"`, `"BBC Sounds"`), `"Sonos"` when derived from a radio station album, or `null` when no signal is present.
+- `station` (`string | null`) — canonical radio station name derived from album metadata (e.g. `"BBC 6 Music"`, `"BBC Radio 2"`), or `null`.
+- `is_presenter_link` (`boolean`) — `true` for radio presenter/rewind pseudo-tracks so stats exclude them from top artists/tracks by default.
 
 ## Live Now Playing Stream
 

@@ -1,5 +1,8 @@
 import { SELF } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { backfillDerivedMetadata } from "../src/db";
+import { deriveListenMetadata, deriveStationFromAlbum } from "../src/metadata";
 
 const SCROBBLE_TOKEN = "test-scrobble-secret-token-1234";
 const MCP_TOKEN = "test-mcp-readonly-token-5678";
@@ -489,5 +492,224 @@ describe("music-scrobble-mcp Worker", () => {
     expect(stateJson.recent_listens[0]?.track_name).toBe("Auto Rock");
 
     ws!.close(1000, "done");
+  });
+
+  it("derives Sonos stations, surfaces media_player, flags presenter links, and supports idempotent backfill", async () => {
+    // Unit-check station normalisation table
+    expect(deriveStationFromAlbum("Radio 6 Music")).toBe("BBC 6 Music");
+    expect(deriveStationFromAlbum("  BBC Radio 6 Music  ")).toBe("BBC 6 Music");
+    expect(deriveStationFromAlbum("BBC Radio 6 Music - Lauren Laverne")).toBe("BBC 6 Music");
+    expect(deriveStationFromAlbum("Radio 2")).toBe("BBC Radio 2");
+    expect(deriveStationFromAlbum("BBC Radio 1")).toBe("BBC Radio 1");
+    expect(deriveStationFromAlbum("Radio 1's Live Lounge")).toBeNull();
+    expect(deriveStationFromAlbum("The Bones Of What You Believe")).toBeNull();
+
+    // Precedence: explicit media_player beats Sonos default while keeping album-derived station
+    expect(
+      deriveListenMetadata({
+        artist_name: "Factory Floor",
+        track_name: "Continuation",
+        release_name: "Radio 6 Music",
+        media_player: "BBC Sounds",
+      }),
+    ).toEqual({
+      source: "BBC Sounds",
+      station: "BBC 6 Music",
+      is_presenter_link: false,
+    });
+
+    const baseTs = Math.floor(Date.parse("2026-12-14T11:25:00Z") / 1000);
+
+    // Submit Sonos Radio 6 Music tracks, presenter links, a BBC Sounds phone listen, and an unknown listen
+    const submitRes = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "import",
+        payload: [
+          {
+            listened_at: baseTs,
+            track_metadata: {
+              artist_name: "Factory Floor",
+              track_name: "Continuation",
+              release_name: "Radio 6 Music",
+            },
+          },
+          {
+            listened_at: baseTs + 120,
+            track_metadata: {
+              artist_name: "Lauren Laverne 10:00 – 13:00",
+              track_name: "Words from David Stubbs around new Burial collection of essays",
+              release_name: "Radio 6 Music",
+            },
+          },
+          {
+            listened_at: baseTs + 240,
+            track_metadata: {
+              artist_name: "Lauren Laverne 10:00 – 13:00",
+              track_name: "Words from David Stubbs around new Burial collection of essays",
+              release_name: "Radio 6 Music",
+            },
+          },
+          {
+            listened_at: baseTs + 360,
+            track_metadata: {
+              artist_name: "Ed O'Brien",
+              track_name: "Blue Morpho",
+              release_name: "Radio 6 Music",
+            },
+          },
+          {
+            listened_at: baseTs + 480,
+            track_metadata: {
+              artist_name: "« Rewound to 09:14",
+              track_name: "Nick Grimshaw",
+            },
+          },
+          {
+            listened_at: baseTs + 600,
+            track_metadata: {
+              artist_name: "Vashti Bunyan",
+              track_name: "Train Song",
+              additional_info: {
+                media_player: "BBC Sounds",
+              },
+            },
+          },
+          {
+            listened_at: baseTs + 720,
+            track_metadata: {
+              artist_name: "The Strokes",
+              track_name: "Someday",
+              release_name: "Is This It",
+            },
+          },
+        ],
+      }),
+    });
+    expect(submitRes.status).toBe(200);
+
+    // 1. get_recent_listens returns additive source, station, is_presenter_link and preserves original album
+    const recentRes = await mcpRequest({
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/call",
+      params: {
+        name: "get_recent_listens",
+        arguments: { limit: 10 },
+      },
+    });
+    expect(recentRes.status).toBe(200);
+    const recentPayload = JSON.parse(
+      (
+        (await parseMcpResponse(recentRes)).result as {
+          content: Array<{ text: string }>;
+        }
+      ).content[0]!.text,
+    ) as {
+      tracks: Array<{
+        artist: string;
+        track: string;
+        album?: string;
+        source: string | null;
+        station: string | null;
+        is_presenter_link: boolean;
+      }>;
+    };
+
+    const factoryFloor = recentPayload.tracks.find((t) => t.artist === "Factory Floor");
+    expect(factoryFloor).toMatchObject({
+      artist: "Factory Floor",
+      track: "Continuation",
+      album: "Radio 6 Music",
+      source: "Sonos",
+      station: "BBC 6 Music",
+      is_presenter_link: false,
+    });
+
+    const lauren = recentPayload.tracks.find((t) => t.artist.startsWith("Lauren Laverne"));
+    expect(lauren).toMatchObject({
+      album: "Radio 6 Music",
+      source: "Sonos",
+      station: "BBC 6 Music",
+      is_presenter_link: true,
+    });
+
+    const bbcSoundsPhone = recentPayload.tracks.find((t) => t.artist === "Vashti Bunyan");
+    expect(bbcSoundsPhone).toMatchObject({
+      artist: "Vashti Bunyan",
+      track: "Train Song",
+      source: "BBC Sounds",
+      station: null,
+      is_presenter_link: false,
+    });
+
+    const unknownListen = recentPayload.tracks.find((t) => t.artist === "The Strokes");
+    expect(unknownListen).toMatchObject({
+      album: "Is This It",
+      source: null,
+      station: null,
+      is_presenter_link: false,
+    });
+
+    // 2. get_listening_stats excludes presenter links from top_artists/top_tracks and reports by_service + by_station
+    const statsRes = await mcpRequest({
+      jsonrpc: "2.0",
+      id: 102,
+      method: "tools/call",
+      params: {
+        name: "get_listening_stats",
+        arguments: {
+          start_time: baseTs,
+          end_time: baseTs + 720,
+        },
+      },
+    });
+    expect(statsRes.status).toBe(200);
+    const stats = JSON.parse(
+      (
+        (await parseMcpResponse(statsRes)).result as {
+          content: Array<{ text: string }>;
+        }
+      ).content[0]!.text,
+    ) as {
+      total_listens: number;
+      music_listens: number;
+      presenter_links: number;
+      top_artists: Array<{ artist_name: string; play_count: number }>;
+      by_service: Array<{ service: string; play_count: number }>;
+      by_station: Array<{ station: string; play_count: number }>;
+    };
+
+    expect(stats.total_listens).toBe(7);
+    expect(stats.music_listens).toBe(4);
+    expect(stats.presenter_links).toBe(3);
+    expect(stats.top_artists.some((a) => a.artist_name.includes("Lauren Laverne"))).toBe(false);
+    expect(stats.top_artists.some((a) => a.artist_name.includes("Rewound"))).toBe(false);
+    expect(stats.by_service).toEqual(
+      expect.arrayContaining([
+        { service: "Sonos", play_count: 4 },
+        { service: "BBC Sounds", play_count: 1 },
+        { service: "Unknown", play_count: 2 },
+      ]),
+    );
+    expect(stats.by_station).toEqual([{ station: "BBC 6 Music", play_count: 4 }]);
+
+    // 3. Backfill idempotency: wipe derived columns on existing rows, run backfill twice
+    await env.DB.prepare(
+      "UPDATE listens SET source = NULL, station = NULL, is_presenter_link = 0 WHERE listened_at >= ?",
+    )
+      .bind(baseTs)
+      .run();
+
+    const firstBackfill = await backfillDerivedMetadata(env.DB);
+    expect(firstBackfill.updated_listens).toBe(6); // 4 Sonos + 1 Rewound + 1 BBC Sounds (The Strokes stays null/null/0)
+
+    const secondBackfill = await backfillDerivedMetadata(env.DB);
+    expect(secondBackfill.updated_listens).toBe(0);
+    expect(secondBackfill.updated_now_playing).toBe(0);
   });
 });

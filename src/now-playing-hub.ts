@@ -6,12 +6,14 @@ import {
   type NowPlayingInput,
   type NowPlayingRow,
 } from "./db";
+import { deriveListenMetadata } from "./metadata";
 import { formatIsoUtc } from "./time";
 
 const DEFAULT_NOW_PLAYING_TTL_SEC = 600; // 10 minutes
 const MIN_NOW_PLAYING_TTL_SEC = 120; // 2 minutes
 const MAX_NOW_PLAYING_TTL_SEC = 900; // 15 minutes
 const RECENT_LISTENS_LIMIT = 10;
+const STATE_SCHEMA_VERSION = 2;
 
 export interface LiveTrack {
   artist_name: string;
@@ -21,6 +23,9 @@ export interface LiveTrack {
   media_player: string | null;
   music_service: string | null;
   music_service_name: string | null;
+  source: string | null;
+  station: string | null;
+  is_presenter_link: boolean;
 }
 
 export interface LiveNowPlaying extends LiveTrack {
@@ -43,6 +48,7 @@ export interface NowPlayingSnapshot {
 }
 
 interface StoredLiveState {
+  version?: number;
   hydrated: boolean;
   now_playing: LiveNowPlaying | null;
   expires_at: number | null;
@@ -50,6 +56,14 @@ interface StoredLiveState {
 }
 
 function toLiveNowPlaying(row: NowPlayingInput | NowPlayingRow): LiveNowPlaying {
+  const derived = deriveListenMetadata(row);
+  const source = row.source !== undefined ? row.source : derived.source;
+  const station = row.station !== undefined ? row.station : derived.station;
+  const isPresenterLink =
+    row.is_presenter_link !== undefined
+      ? Boolean(row.is_presenter_link)
+      : derived.is_presenter_link;
+
   return {
     artist_name: row.artist_name,
     track_name: row.track_name,
@@ -58,12 +72,16 @@ function toLiveNowPlaying(row: NowPlayingInput | NowPlayingRow): LiveNowPlaying 
     media_player: row.media_player,
     music_service: row.music_service,
     music_service_name: row.music_service_name,
+    source,
+    station,
+    is_presenter_link: isPresenterLink,
     updated_at: row.updated_at,
     updated_at_iso: formatIsoUtc(row.updated_at),
   };
 }
 
 function toLiveRecentListen(row: ListenRow): LiveRecentListen {
+  const derived = deriveListenMetadata(row);
   return {
     artist_name: row.artist_name,
     track_name: row.track_name,
@@ -72,6 +90,12 @@ function toLiveRecentListen(row: ListenRow): LiveRecentListen {
     media_player: row.media_player,
     music_service: row.music_service,
     music_service_name: row.music_service_name,
+    source: row.source ?? derived.source,
+    station: row.station ?? derived.station,
+    is_presenter_link:
+      row.is_presenter_link !== undefined
+        ? Boolean(row.is_presenter_link)
+        : derived.is_presenter_link,
     listened_at: row.listened_at,
     listened_at_iso: formatIsoUtc(row.listened_at),
   };
@@ -138,7 +162,7 @@ export class NowPlayingHub extends DurableObject<Env> {
   private async ensureHydrated(): Promise<StoredLiveState> {
     const nowSec = Math.floor(Date.now() / 1000);
     const existing = this.readStoredState();
-    if (existing?.hydrated) {
+    if (existing?.hydrated && existing.version === STATE_SCHEMA_VERSION) {
       if (this.pruneExpired(existing, nowSec)) {
         this.writeStoredState(existing);
       }
@@ -156,6 +180,7 @@ export class NowPlayingHub extends DurableObject<Env> {
       : null;
 
     const state: StoredLiveState = {
+      version: STATE_SCHEMA_VERSION,
       hydrated: true,
       now_playing: nowPlaying && expiresAt !== null && nowSec < expiresAt ? nowPlaying : null,
       expires_at: nowPlaying && expiresAt !== null && nowSec < expiresAt ? expiresAt : null,
