@@ -312,6 +312,28 @@ export async function handleListenBrainzRequest(
             if (bbcMatch.parsedShow) {
               await upsertStationShow(env.DB, bbcMatch.station, bbcMatch.parsedShow, nowSec);
             }
+            if (bbcMatch.isPresenterLink) {
+              if (bbcMatch.show) {
+                try {
+                  await getNowPlayingHubStub(env).publishShowUpdated(bbcMatch.station, bbcMatch.show);
+                } catch (err) {
+                  console.error(
+                    JSON.stringify({
+                      event: "now_playing_show_broadcast_failed",
+                      error: err instanceof Error ? err.message : "Unknown error",
+                    }),
+                  );
+                }
+              }
+              console.log(
+                JSON.stringify({
+                  event: "scrobble_playing_now_bbc_presenter_link",
+                  station: bbcMatch.station,
+                  show: bbcMatch.show,
+                }),
+              );
+              return Response.json({ status: "ok" });
+            }
           }
         } catch (err) {
           console.error(
@@ -448,6 +470,9 @@ export async function handleListenBrainzRequest(
           if (bbcMatch) {
             row.station = bbcMatch.station;
             row.show = bbcMatch.show;
+            if (bbcMatch.isPresenterLink) {
+              row.is_presenter_link = true;
+            }
             if (bbcMatch.parsedShow) {
               await upsertStationShow(env.DB, bbcMatch.station, bbcMatch.parsedShow, row.listened_at);
             }

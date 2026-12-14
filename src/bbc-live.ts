@@ -50,6 +50,7 @@ interface RmsBroadcastItem {
   end?: string;
   titles?: {
     primary?: string | null;
+    secondary?: string | null;
   };
 }
 
@@ -61,6 +62,7 @@ export interface BbcLiveMatch {
   station: string;
   show: string | null;
   parsedShow: ParsedPresenterShow | null;
+  isPresenterLink: boolean;
 }
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -175,6 +177,58 @@ export async function lookupBbcLiveListen(
   }
 
   if (!matchedStation) {
+    // Check if the BBC Sounds payload is a presenter/show bumper where
+    // track_name === broadcast.titles.primary (e.g. "Craig Charles") and
+    // artist_name === broadcast.titles.secondary (e.g. "An uplifting mix of music...")
+    const broadcastResults = await Promise.allSettled(
+      BBC_LIVE_STATIONS.map(async (station) => {
+        const broadcastUrl = `${RMS_BASE_URL}/broadcasts/poll/${station.serviceId}`;
+        const broadcastJson = await fetchJsonWithCache<RmsBroadcastsResponse>(
+          broadcastUrl,
+          300,
+          fetcher,
+        );
+        const broadcasts = broadcastJson?.data ?? [];
+        const listenMs = input.listen_sec * 1000;
+        const activeBroadcast =
+          broadcasts.find((b) => {
+            const startMs = b.start ? Date.parse(b.start) : NaN;
+            const endMs = b.end ? Date.parse(b.end) : NaN;
+            return (
+              !Number.isNaN(startMs) &&
+              !Number.isNaN(endMs) &&
+              listenMs >= startMs &&
+              listenMs <= endMs
+            );
+          }) ?? broadcasts[0];
+
+        const primary = normalizeForMatch(activeBroadcast?.titles?.primary);
+        const secondary = normalizeForMatch(activeBroadcast?.titles?.secondary);
+        if (!primary) return null;
+
+        const matchesPresenterBumper =
+          (normTrack === primary && (!secondary || looseTextMatch(normArtist, secondary))) ||
+          (normArtist === primary && (!secondary || looseTextMatch(normTrack, secondary)));
+
+        if (!matchesPresenterBumper) return null;
+
+        const parsedShow = buildParsedBroadcastShow(activeBroadcast);
+        const fallbackPresenter = activeBroadcast?.titles?.primary?.trim() || null;
+        return {
+          station: station.canonical,
+          show: parsedShow?.show ?? fallbackPresenter,
+          parsedShow,
+          isPresenterLink: true,
+        } satisfies BbcLiveMatch;
+      }),
+    );
+
+    for (const result of broadcastResults) {
+      if (result.status === "fulfilled" && result.value) {
+        return result.value;
+      }
+    }
+
     return null;
   }
 
@@ -202,12 +256,14 @@ export async function lookupBbcLiveListen(
       station: matchedStation.canonical,
       show: parsedShow?.show ?? fallbackPresenter,
       parsedShow,
+      isPresenterLink: false,
     };
   } catch {
     return {
       station: matchedStation.canonical,
       show: null,
       parsedShow: null,
+      isPresenterLink: false,
     };
   }
 }

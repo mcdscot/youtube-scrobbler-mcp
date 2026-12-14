@@ -809,7 +809,10 @@ describe("music-scrobble-mcp Worker", () => {
             {
               start: "2026-12-14T13:00:00Z",
               end: "2026-12-14T16:00:00Z",
-              titles: { primary: "Craig Charles" },
+              titles: {
+                primary: "Craig Charles",
+                secondary: "An uplifting mix of music and chat with Alan Leeds",
+              },
             },
           ],
         });
@@ -831,12 +834,28 @@ describe("music-scrobble-mcp Worker", () => {
     expect(match).toMatchObject({
       station: "BBC 6 Music",
       show: "Craig Charles 13:00 – 16:00",
+      isPresenterLink: false,
     });
     expect(match?.parsedShow).toMatchObject({
       presenter: "Craig Charles",
       slot: "13:00 – 16:00",
       start_minutes: 780,
       end_minutes: 960,
+    });
+
+    // Matches BBC Sounds presenter bumper where track_name is presenter and artist_name is show blurb
+    const bumperMatch = await lookupBbcLiveListen(
+      {
+        artist_name: "An uplifting mix of music and chat with Alan Leeds",
+        track_name: "Craig Charles",
+        listen_sec: listenSec,
+      },
+      mockFetch,
+    );
+    expect(bumperMatch).toMatchObject({
+      station: "BBC 6 Music",
+      show: "Craig Charles 13:00 – 16:00",
+      isPresenterLink: true,
     });
 
     // Non-matching on-demand / catch-up track returns null (no false positives)
