@@ -1,5 +1,13 @@
 import { extractAuthToken, verifySecret } from "./auth";
-import { lookupBbcLiveListen } from "./bbc-live";
+import {
+  computeTrackSyncTiming,
+  DEFAULT_BBC_FALLBACK_NUDGE_MS,
+  DEFAULT_BBC_STREAM_BUFFER_MS,
+  findBbcStationConfig,
+  lookupBbcLiveListen,
+  parseEnvOffsetMs,
+  type BbcLiveMatch,
+} from "./bbc-live";
 import {
   deleteListen,
   getListenCount,
@@ -241,7 +249,8 @@ export async function handleListenBrainzRequest(
       );
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
 
     if (listenType === "playing_now") {
       const first = rawBody.payload[0];
@@ -292,23 +301,32 @@ export async function handleListenBrainzRequest(
         return Response.json({ status: "ok" });
       }
 
+      const runtimeEnv = env as Env & {
+        BBC_LIVE_LOOKUP?: string;
+        BBC_STREAM_BUFFER_MS?: string;
+        BBC_FALLBACK_NUDGE_MS?: string;
+      };
+
       let station = derived.station;
       let activeShow = await resolveShowForListen(env.DB, station, nowSec);
+      let bbcMatch: BbcLiveMatch | null = null;
 
-      if (
-        !station &&
-        derived.source?.toLowerCase() === "bbc sounds" &&
-        (env as Env & { BBC_LIVE_LOOKUP?: string }).BBC_LIVE_LOOKUP !== "false"
-      ) {
+      const shouldLookupBbc =
+        runtimeEnv.BBC_LIVE_LOOKUP !== "false" &&
+        ((!station && derived.source?.toLowerCase() === "bbc sounds") ||
+          (station !== null && findBbcStationConfig(station) !== null));
+
+      if (shouldLookupBbc) {
         try {
-          const bbcMatch = await lookupBbcLiveListen({
+          bbcMatch = await lookupBbcLiveListen({
             artist_name: meta.artist_name,
             track_name: meta.track_name,
             listen_sec: nowSec,
+            knownStation: station,
           });
           if (bbcMatch) {
             station = bbcMatch.station;
-            activeShow = bbcMatch.show;
+            activeShow = bbcMatch.show ?? activeShow;
             if (bbcMatch.parsedShow) {
               await upsertStationShow(env.DB, bbcMatch.station, bbcMatch.parsedShow, nowSec);
             }
@@ -345,12 +363,28 @@ export async function handleListenBrainzRequest(
         }
       }
 
+      const timing = computeTrackSyncTiming({
+        nowMs,
+        durationMs: extractDurationMs(info),
+        station,
+        source: derived.source,
+        bbcMatch,
+        bbcStreamBufferMs: parseEnvOffsetMs(
+          runtimeEnv.BBC_STREAM_BUFFER_MS,
+          DEFAULT_BBC_STREAM_BUFFER_MS,
+        ),
+        bbcFallbackNudgeMs: parseEnvOffsetMs(
+          runtimeEnv.BBC_FALLBACK_NUDGE_MS,
+          DEFAULT_BBC_FALLBACK_NUDGE_MS,
+        ),
+      });
+
       const nowPlayingItem: NowPlayingInput = {
         updated_at: nowSec,
         artist_name: meta.artist_name,
         track_name: meta.track_name,
         release_name: meta.release_name,
-        duration_ms: extractDurationMs(info),
+        duration_ms: timing.duration_ms,
         media_player: mediaPlayer,
         music_service: musicService,
         music_service_name: musicServiceName,
@@ -362,7 +396,12 @@ export async function handleListenBrainzRequest(
       await upsertNowPlaying(env.DB, nowPlayingItem);
 
       try {
-        await getNowPlayingHubStub(env).publishNowPlaying(nowPlayingItem);
+        await getNowPlayingHubStub(env).publishNowPlaying({
+          ...nowPlayingItem,
+          started_at_ms: timing.started_at_ms,
+          sync_source: timing.sync_source,
+          sync_offset_ms: timing.sync_offset_ms,
+        });
       } catch (err) {
         console.error(
           JSON.stringify({
@@ -372,7 +411,13 @@ export async function handleListenBrainzRequest(
         );
       }
 
-      console.log(JSON.stringify({ event: "scrobble_playing_now" }));
+      console.log(
+        JSON.stringify({
+          event: "scrobble_playing_now",
+          sync_source: timing.sync_source,
+          sync_offset_ms: timing.sync_offset_ms,
+        }),
+      );
       return Response.json({ status: "ok" });
     }
 

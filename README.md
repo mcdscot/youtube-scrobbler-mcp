@@ -97,16 +97,22 @@ Each listen returned by the read-only tools also includes derived additive field
 - `station` (`string | null`) — canonical radio station name derived from album metadata (e.g. `"BBC 6 Music"`, `"BBC Radio 2"`), or `null`.
 - `is_presenter_link` (`boolean`) — `true` for radio presenter/rewind pseudo-tracks so stats exclude them from top artists/tracks by default.
 
-## Live Now Playing Stream
+## Live Now Playing Stream & Lyrics Visualizer
 
-The Worker exports a SQLite-backed Durable Object (`NowPlayingHub`, `new_sqlite_classes` — compatible with the Cloudflare Workers Free plan) that fans out track updates to connected dashboards without polling D1:
+The Worker exports a SQLite-backed Durable Object (`NowPlayingHub`, `new_sqlite_classes` — compatible with the Cloudflare Workers Free plan) that fans out track updates and cached time-synced lyrics to connected dashboards without polling D1:
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/now-playing/ws` | `GET` (`Upgrade: websocket`) | Hibernatable WebSocket stream. Sends an immediate `"snapshot"` on connect (hydrating from D1 on cold start), pushes `"update"` frames whenever `/1/submit-listens` or `/1/delete-listen` changes state, and replies `"pong"` to `"ping"` at the edge without waking the Durable Object. |
-| `/now-playing/state` | `GET` | JSON snapshot of the current `now_playing` track, last 10 `recent_listens`, and live `viewers` count. |
+| `/visualizer` | `GET` | Built-in, zero-dependency fullscreen kinetic lyrics visualizer (generative ambient aurora + Apple Music–style synced lyrics, click-a-line resync, fine-tune controls, and idle standby view). |
+| `/now-playing/ws` | `GET` (`Upgrade: websocket`) | Hibernatable WebSocket stream. Sends an immediate `"snapshot"` on connect (hydrating from D1 on cold start), pushes `"update"` frames on track/listen changes, pushes `"lyrics"` frames once LRCLIB resolves a newly played track, and replies `"pong"` to `"ping"` at the edge without waking the Durable Object. |
+| `/now-playing/state` | `GET` | CORS-enabled JSON snapshot of the current `now_playing` track (including `started_at_ms`, `sync_source`, `sync_offset_ms`), cached `lyrics`, last 10 `recent_listens`, `viewers`, and `server_time_ms`. |
+| `/now-playing/lyrics` | `GET` | CORS-enabled JSON response with the cached LRCLIB lyrics (`synced`, `plain`, `instrumental`, or `not_found`) for the currently playing track only (never acts as an open upstream proxy). |
 
-When a `playing_now` scrobble arrives, `NowPlayingHub` also schedules a Durable Object alarm (10 minutes by default, or track duration + 90s when available) so connected clients transition cleanly to an idle state when playback stops.
+### Lyrics Sync & BBC Radio Auto-Nudge
+
+- **LRCLIB lookup & Durable Object cache:** When a `playing_now` scrobble arrives, `NowPlayingHub` immediately broadcasts the track change and checks its embedded SQLite `lyrics_cache` (30-day TTL for hits, 24-hour TTL for misses, capped at 500 tracks). On a cache miss, it resolves `/api/get` (falling back to `/api/search`) via `ctx.waitUntil` and broadcasts a `"lyrics"` frame over WebSocket. Set `LYRICS_LOOKUP="false"` in Worker vars to disable outbound lookups.
+- **Two-tier BBC Radio auto-nudge:** For live BBC Radio tracks (both BBC Sounds and Sonos), the Worker queries BBC RMS `segments/latest` + `broadcasts/poll` to anchor `started_at_ms` directly to `broadcast.start + segment.offset.start + BBC_STREAM_BUFFER_MS` (default `22000` ms, `sync_source: "bbc_rms"`), backfilling `duration_ms` when missing. When exact RMS offsets aren't available, it applies a fallback metadata-delay nudge (`BBC_FALLBACK_NUDGE_MS`, default `12000` ms, `sync_source: "bbc_auto_nudge"`).
+- **Clean expiry:** `NowPlayingHub` schedules a Durable Object alarm (10 minutes by default, or track duration + 90s when available) so connected clients transition cleanly to an idle state when playback stops.
 
 ## Local Development & Tests
 

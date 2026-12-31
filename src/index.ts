@@ -2,14 +2,23 @@ import { extractAuthToken, verifySecret } from "./auth";
 import { handleListenBrainzRequest } from "./listenbrainz";
 import { handleMcpRequest } from "./mcp";
 import { getNowPlayingHubStub, NowPlayingHub } from "./now-playing-hub";
+import { renderVisualizerHtml } from "./visualizer";
 
 export { NowPlayingHub };
 
-function withSecurityHeaders(response: Response): Response {
+const VISUALIZER_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; form-action 'none'";
+
+function withSecurityHeaders(response: Response, extraHeaders?: Record<string, string>): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Cache-Control", "no-store");
   headers.set("Referrer-Policy", "no-referrer");
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers.set(k, v);
+    }
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -33,7 +42,25 @@ export default {
         );
       }
 
-      // Public read-only live Now Playing stream (WebSocket) and snapshot (JSON)
+      // Public kinetic lyrics visualizer page
+      if (path === "/visualizer") {
+        if (request.method !== "GET") {
+          return withSecurityHeaders(
+            Response.json({ error: "Method Not Allowed" }, { status: 405 }),
+          );
+        }
+        return withSecurityHeaders(
+          new Response(renderVisualizerHtml(), {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Security-Policy": VISUALIZER_CSP,
+            },
+          }),
+        );
+      }
+
+      // Public read-only live Now Playing stream (WebSocket), snapshot (JSON), and current lyrics
       if (path === "/now-playing/ws") {
         if (request.method !== "GET") {
           return withSecurityHeaders(
@@ -51,7 +78,16 @@ export default {
 
       if (path === "/now-playing/state" && request.method === "GET") {
         const snapshot = await getNowPlayingHubStub(env).getSnapshot();
-        return withSecurityHeaders(Response.json(snapshot));
+        return withSecurityHeaders(Response.json(snapshot), {
+          "Access-Control-Allow-Origin": "*",
+        });
+      }
+
+      if (path === "/now-playing/lyrics" && request.method === "GET") {
+        const lyrics = await getNowPlayingHubStub(env).getCurrentLyrics();
+        return withSecurityHeaders(Response.json(lyrics), {
+          "Access-Control-Allow-Origin": "*",
+        });
       }
 
       // ListenBrainz-compatible ingest API (authenticated with SCROBBLE_TOKEN)

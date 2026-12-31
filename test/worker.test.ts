@@ -1,8 +1,14 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { lookupBbcLiveListen } from "../src/bbc-live";
+import { computeTrackSyncTiming, lookupBbcLiveListen } from "../src/bbc-live";
 import { backfillDerivedMetadata } from "../src/db";
+import {
+  buildLyricsTrackKey,
+  cleanTrackTitle,
+  lookupLyricsFromLrclib,
+  parseLrc,
+} from "../src/lyrics";
 import { deriveListenMetadata, deriveStationFromAlbum } from "../src/metadata";
 
 const SCROBBLE_TOKEN = "test-scrobble-secret-token-1234";
@@ -964,5 +970,305 @@ describe("music-scrobble-mcp Worker", () => {
     expect(searchData.count).toBe(2);
     // Original BBC Sounds row was enriched with BBC 6 Music from the handoff
     expect(searchData.tracks.every((t) => t.station === "BBC 6 Music")).toBe(true);
+  });
+
+  it("parses LRC timestamps, multi-timestamps, offsets, and resolves lyrics from LRCLIB", async () => {
+    const rawLrc = [
+      "[ar:Daft Punk]",
+      "[ti:Instant Crush]",
+      "[offset:+500]",
+      "[00:05.00][01:02.500] I didn't want to be the one to forget",
+      "[00:10.25] <00:10.25> I thought of <00:11.00> everything I'd never regret",
+      "[00:20.00] ",
+      "[00:30.10] And we will never be alone again",
+    ].join("\n");
+
+    const parsed = parseLrc(rawLrc);
+    expect(parsed).toEqual([
+      { time_ms: 4500, text: "I didn't want to be the one to forget" },
+      { time_ms: 9750, text: "I thought of everything I'd never regret" },
+      { time_ms: 19500, text: "" },
+      { time_ms: 29600, text: "And we will never be alone again" },
+      { time_ms: 62000, text: "I didn't want to be the one to forget" },
+    ]);
+
+    expect(cleanTrackTitle("Glue (Official Video) [2021 Remaster]")).toBe("Glue");
+    expect(cleanTrackTitle("Lose Yourself - Radio Edit")).toBe("Lose Yourself");
+    expect(buildLyricsTrackKey("Bicep - Topic", "Apricots")).toBe("bicep::apricots");
+
+    // Verify /api/get skips radio station as album_name and falls back to /api/search on 404
+    const requestedUrls: string[] = [];
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url.includes("/api/get?")) {
+        return Response.json({ statusCode: 404, name: "TrackNotFound" }, { status: 404 });
+      }
+      if (url.includes("/api/search?")) {
+        return Response.json([
+          {
+            id: 101,
+            artistName: "The Cure",
+            trackName: "Just Like Heaven",
+            duration: 212,
+            instrumental: false,
+            plainLyrics: "Show me show me show me",
+            syncedLyrics: null,
+          },
+          {
+            id: 102,
+            artistName: "The Cure",
+            trackName: "Just Like Heaven",
+            duration: 213,
+            instrumental: false,
+            plainLyrics: "Show me show me show me\nHow you do that trick",
+            syncedLyrics: "[00:34.10] Show me, show me, show me\n[00:37.40] How you do that trick",
+          },
+        ]);
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const lyrics = await lookupLyricsFromLrclib(
+      {
+        artist_name: "The Cure",
+        track_name: "Just Like Heaven (2006 Remaster)",
+        release_name: "BBC 6 Music",
+        station: "BBC 6 Music",
+        duration_ms: 213_000,
+      },
+      mockFetch,
+      1_700_000_000,
+    );
+
+    expect(requestedUrls[0]).toContain("/api/get?");
+    expect(requestedUrls[0]).not.toContain("album_name=");
+    expect(requestedUrls[1]).toContain("/api/search?");
+    expect(lyrics).toMatchObject({
+      status: "synced",
+      source: "lrclib",
+      duration_ms: 213_000,
+      lines: [
+        { time_ms: 34100, text: "Show me, show me, show me" },
+        { time_ms: 37400, text: "How you do that trick" },
+      ],
+    });
+
+    // Transient 429 must return null so callers do not negative-cache rate limits
+    const rateLimited = await lookupLyricsFromLrclib(
+      { artist_name: "Bicep", track_name: "Glue" },
+      async () => new Response("Too Many Requests", { status: 429 }),
+    );
+    expect(rateLimited).toBeNull();
+  });
+
+  it("extracts BBC RMS segment offsets for single-station lookups and computes two-tier BBC auto-nudge", async () => {
+    const broadcastStartIso = "2026-12-14T13:00:00Z";
+    const broadcastStartMs = Date.parse(broadcastStartIso);
+    const segmentOffsetStartSec = 770; // 13:12:50Z
+    const segmentOffsetEndSec = 1034; // 264s duration
+    const nowMs = broadcastStartMs + segmentOffsetStartSec * 1000 + 55_000; // 55s after studio start
+
+    const requestedUrls: string[] = [];
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url.includes("/services/bbc_6music/segments/latest")) {
+        return Response.json({
+          data: [
+            {
+              segment_type: "music",
+              titles: { primary: "Eminem", secondary: "Lose Yourself" },
+              offset: {
+                start: segmentOffsetStartSec,
+                end: segmentOffsetEndSec,
+                label: "Now Playing",
+                now_playing: true,
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes("/broadcasts/poll/bbc_6music")) {
+        return Response.json({
+          data: [
+            {
+              start: broadcastStartIso,
+              end: "2026-12-14T16:00:00Z",
+              titles: { primary: "Craig Charles" },
+            },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    };
+
+    // Known Sonos station queries ONLY bbc_6music (not all 6 stations)
+    const match = await lookupBbcLiveListen(
+      {
+        artist_name: "Eminem",
+        track_name: "Lose Yourself",
+        listen_sec: Math.floor(nowMs / 1000),
+        knownStation: "BBC 6 Music",
+      },
+      mockFetch,
+    );
+
+    expect(requestedUrls).toHaveLength(2);
+    expect(match).toMatchObject({
+      station: "BBC 6 Music",
+      show: "Craig Charles 13:00 – 16:00",
+      isPresenterLink: false,
+      segmentStartMs: broadcastStartMs + segmentOffsetStartSec * 1000,
+      segmentDurationMs: 264_000,
+      segmentNowPlaying: true,
+    });
+
+    // Tier 1: exact BBC RMS anchor + 22s stream buffer
+    const rmsTiming = computeTrackSyncTiming({
+      nowMs,
+      durationMs: null,
+      station: "BBC 6 Music",
+      source: "Sonos",
+      bbcMatch: match,
+    });
+    expect(rmsTiming).toEqual({
+      started_at_ms: broadcastStartMs + segmentOffsetStartSec * 1000 + 22_000,
+      sync_source: "bbc_rms",
+      sync_offset_ms: 33_000,
+      duration_ms: 264_000,
+    });
+
+    // Catch-up / out-of-window BBC segment falls back to Tier 2 (bbc_auto_nudge)
+    const catchupTiming = computeTrackSyncTiming({
+      nowMs: nowMs + 3_600_000, // 1 hour later
+      durationMs: null,
+      station: "BBC 6 Music",
+      source: "BBC Sounds",
+      bbcMatch: match,
+    });
+    expect(catchupTiming).toEqual({
+      started_at_ms: nowMs + 3_600_000 - 12_000,
+      sync_source: "bbc_auto_nudge",
+      sync_offset_ms: 12_000,
+      duration_ms: 264_000,
+    });
+
+    // On-demand player uses standard scrobble latency compensation
+    const ytmTiming = computeTrackSyncTiming({
+      nowMs,
+      durationMs: 240_000,
+      station: null,
+      source: "YouTube Music",
+      bbcMatch: null,
+    });
+    expect(ytmTiming).toEqual({
+      started_at_ms: nowMs - 1_500,
+      sync_source: "scrobble",
+      sync_offset_ms: 1_500,
+      duration_ms: 240_000,
+    });
+  });
+
+  it("serves /visualizer with strict CSP, exposes /now-playing/lyrics with CORS, and preserves timing on mid-track handoffs", async () => {
+    const vizRes = await SELF.fetch("http://localhost/visualizer");
+    expect(vizRes.status).toBe(200);
+    expect(vizRes.headers.get("Content-Type")).toContain("text/html");
+    expect(vizRes.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    expect(vizRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const html = await vizRes.text();
+    expect(html).toContain("/now-playing/ws");
+    expect(html).toContain("BBC Auto-Nudge");
+
+    const vizPost = await SELF.fetch("http://localhost/visualizer", { method: "POST" });
+    expect(vizPost.status).toBe(405);
+
+    // Post a live BBC Radio playing_now scrobble (BBC_LIVE_LOOKUP is false in test env -> Tier 2 bbc_auto_nudge)
+    const firstPost = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "playing_now",
+        payload: [
+          {
+            track_metadata: {
+              artist_name: "Fontaines D.C.",
+              track_name: "Starburster",
+              release_name: "BBC Radio 6 Music",
+              additional_info: { media_player: "Sonos" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(firstPost.status).toBe(200);
+
+    const stateRes = await SELF.fetch("http://localhost/now-playing/state");
+    expect(stateRes.status).toBe(200);
+    expect(stateRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    const state = (await stateRes.json()) as {
+      is_playing: boolean;
+      server_time_ms: number;
+      now_playing: {
+        artist_name: string;
+        station: string | null;
+        started_at_ms: number;
+        sync_source: string;
+        sync_offset_ms: number;
+      };
+    };
+    expect(state.is_playing).toBe(true);
+    expect(state.now_playing.station).toBe("BBC 6 Music");
+    expect(state.now_playing.sync_source).toBe("bbc_auto_nudge");
+    expect(state.now_playing.sync_offset_ms).toBe(12_000);
+    expect(typeof state.server_time_ms).toBe("number");
+
+    const firstStartedAtMs = state.now_playing.started_at_ms;
+
+    // Wait briefly and post same track again (simulating mid-track source handoff) -> preserves started_at_ms
+    await new Promise((r) => setTimeout(r, 30));
+    const handoffPost = await SELF.fetch("http://localhost/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: `Token ${SCROBBLE_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        listen_type: "playing_now",
+        payload: [
+          {
+            track_metadata: {
+              artist_name: "Fontaines D.C.",
+              track_name: "Starburster",
+              additional_info: { media_player: "BBC Sounds" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(handoffPost.status).toBe(200);
+
+    const afterHandoff = (await (
+      await SELF.fetch("http://localhost/now-playing/state")
+    ).json()) as {
+      now_playing: { started_at_ms: number; station: string | null };
+    };
+    expect(afterHandoff.now_playing.started_at_ms).toBe(firstStartedAtMs);
+    expect(afterHandoff.now_playing.station).toBe("BBC 6 Music");
+
+    // /now-playing/lyrics exposes active track lyrics state with CORS
+    const lyricsRes = await SELF.fetch("http://localhost/now-playing/lyrics");
+    expect(lyricsRes.status).toBe(200);
+    expect(lyricsRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    const lyricsBody = (await lyricsRes.json()) as {
+      is_playing: boolean;
+      track_key: string | null;
+      lyrics: unknown;
+    };
+    expect(lyricsBody.is_playing).toBe(true);
+    expect(lyricsBody.track_key).toBe("fontaines d c::starburster");
   });
 });
